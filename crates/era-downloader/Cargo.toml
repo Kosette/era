@@ -1,0 +1,25 @@
+[package]
+name = "era-downloader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+era-manifest.workspace = true
+era-store.workspace = true
+fs2.workspace = true
+futures.workspace = true
+hex.workspace = true
+lru.workspace = true
+rand.workspace = true
+rayon.workspace = true
+reqwest.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true

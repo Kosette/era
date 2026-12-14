@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/era-manifest",
+    "crates/era-api",
+    "crates/era-store",
+    "crates/era-downloader",
+    "crates/era-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4"
+crc32fast = "1"
+dirs = "6"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+fs2 = "0.4"
+futures = "0.3"
+glob-match = "0.2"
+hex = "0.4"
+indicatif = "0.17"
+lru = "0.12"
+rand = "0.8"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = { version = "0.10", features = ["asm"] }
+shlex = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "time", "signal", "process", "io-util"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# Dev / testing dependencies
+axum = "0.8"
+wiremock = "0.6"
+
+# Internal workspace crates
+era-manifest = { path = "crates/era-manifest" }
+era-api = { path = "crates/era-api" }
+era-store = { path = "crates/era-store" }
+era-downloader = { path = "crates/era-downloader" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
