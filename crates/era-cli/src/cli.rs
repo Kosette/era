@@ -91,6 +91,13 @@ pub enum Command {
     #[command(name = "sync-saves")]
     SyncSaves(SyncSavesArgs),
 
+    /// Clean corrupted cloud save manifests and orphaned cloud chunks
+    #[command(name = "clean-saves")]
+    CleanSaves(CleanSavesArgs),
+
+    /// Remove stale manifests, temporary files, and reclaim database space
+    Cleanup(CleanupArgs),
+
     /// Manage game aliases in config.toml
     Alias(AliasArgs),
 
@@ -440,6 +447,35 @@ pub struct SyncSavesArgs {
     /// Ignore Epic CloudIncludeList / CloudExcludeList filters
     #[arg(long)]
     pub disable_filters: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CleanSavesArgs {
+    /// Optional app name filter (checks all apps if omitted)
+    pub app: Option<String>,
+
+    /// Also delete incomplete saves that are only missing some chunks
+    #[arg(long)]
+    pub delete_incomplete: bool,
+
+    /// Preview broken manifests and orphaned chunks without deleting anything
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CleanupArgs {
+    /// Keep old/unreferenced manifest files in manifests/
+    #[arg(long)]
+    pub keep_manifests: bool,
+
+    /// Also clear in-progress chunk resume records for unfinished downloads
+    #[arg(long)]
+    pub clear_resume: bool,
+
+    /// Preview files and records that would be cleaned without deleting anything
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]

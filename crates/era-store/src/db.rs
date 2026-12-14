@@ -407,6 +407,49 @@ impl StateDb {
         Ok(())
     }
 
+    /// Counts resume journal rows belonging to apps already marked installed.
+    pub fn count_orphan_resume(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM download_resume
+             WHERE LOWER(app_name) IN (SELECT LOWER(app_name) FROM installed_games)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Deletes stale resume journal rows for apps already marked installed,
+    /// preserving in-progress downloads for not-yet-installed apps.
+    pub fn clear_orphan_resume(&self) -> Result<usize> {
+        let rows = self.conn.execute(
+            "DELETE FROM download_resume
+             WHERE LOWER(app_name) IN (SELECT LOWER(app_name) FROM installed_games)",
+            [],
+        )?;
+        Ok(rows)
+    }
+
+    /// Counts all resume journal rows across all apps.
+    pub fn count_all_resume(&self) -> Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM download_resume", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Deletes all chunk-level resume journal rows across all apps.
+    pub fn clear_all_resume(&self) -> Result<usize> {
+        let rows = self.conn.execute("DELETE FROM download_resume", [])?;
+        Ok(rows)
+    }
+
+    /// Truncates the WAL and reclaims free SQLite database pages.
+    pub fn vacuum(&self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        Ok(())
+    }
+
     /// Resolves a user query (exact app_name, configured alias, title, or unambiguous substring)
     /// to a canonical `app_name`.
     pub fn resolve_app_name(

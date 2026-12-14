@@ -57,6 +57,8 @@ async fn run() -> Result<()> {
         Command::ListSaves(args) => commands::saves::cmd_list_saves(&mut ctx, args).await,
         Command::DownloadSaves(args) => commands::saves::cmd_download_saves(&mut ctx, args).await,
         Command::SyncSaves(args) => commands::saves::cmd_sync_saves(&mut ctx, args).await,
+        Command::CleanSaves(args) => commands::saves::cmd_clean_saves(&mut ctx, args).await,
+        Command::Cleanup(args) => commands::cleanup::cmd_cleanup(&mut ctx, args),
         Command::Alias(args) => commands::auth_library::cmd_alias(&mut ctx, args),
         Command::Config(args) => commands::auth_library::cmd_config(&mut ctx, args),
         Command::Completions { .. } => unreachable!(),

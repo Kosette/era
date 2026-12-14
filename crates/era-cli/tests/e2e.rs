@@ -323,3 +323,143 @@ async fn cli_rejects_malicious_path_traversal_manifest() {
     assert!(!games_dir.join("pwned.txt").exists());
     assert!(!tmp.path().join("pwned.txt").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_cleanup_preserves_active_and_removes_stale_files() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("era_data");
+    let games_dir = tmp.path().join("games");
+
+    let (manifest_bytes, blobs) = make_manifest_and_blobs(
+        "CleanDemo",
+        "1.0",
+        "run.sh",
+        &[("run.sh", b"#!/bin/sh\n".to_vec(), true)],
+    );
+    let manifest_file = tmp.path().join("clean_demo.manifest");
+    std::fs::write(&manifest_file, &manifest_bytes).unwrap();
+    let cdn_url = start_blob_server(blobs).await;
+
+    // Install game so CleanDemo has an active manifest in data_dir/manifests/
+    let inst = Command::new(era_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "-y",
+            "install",
+            "CleanDemo",
+            "--manifest",
+            manifest_file.to_str().unwrap(),
+            "--base-url",
+            &cdn_url,
+            "--base-path",
+            games_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(inst.status.success());
+
+    // Create stale manifest, leftover tmp file, an orphaned resume record (for installed CleanDemo),
+    // and an active in-progress resume record (for uninstalled PendingGame).
+    let stale_manifest = data_dir.join("manifests/OldGame_Windows_0.9.manifest");
+    std::fs::write(&stale_manifest, b"stale_manifest_bytes").unwrap();
+    let tmp_ovt = data_dir.join("tmp/leftover.ovt");
+    std::fs::write(&tmp_ovt, b"old_token").unwrap();
+
+    let mut db = era_store::StateDb::open(&data_dir.join("state.db")).unwrap();
+    db.record_resumed_chunks("CleanDemo", "b1", &["chunk-stale".into()])
+        .unwrap();
+    db.record_resumed_chunks("PendingGame", "b2", &["chunk-active".into()])
+        .unwrap();
+    drop(db);
+
+    // 1. Dry-run reports items without deleting anything.
+    let dry = Command::new(era_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "cleanup",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["tmp_files_removed"], 1);
+    assert_eq!(dry_json["stale_manifests_removed"], 1);
+    assert_eq!(dry_json["resume_entries_removed"], 1);
+    assert!(stale_manifest.exists());
+    assert!(tmp_ovt.exists());
+
+    // 2. Cleanup with --keep-manifests preserves stale manifest, deletes tmp & orphan resume only.
+    let keep = Command::new(era_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "cleanup",
+            "--keep-manifests",
+        ])
+        .output()
+        .unwrap();
+    assert!(keep.status.success());
+    let keep_json: serde_json::Value = serde_json::from_slice(&keep.stdout).unwrap();
+    assert_eq!(keep_json["tmp_files_removed"], 1);
+    assert_eq!(keep_json["stale_manifests_removed"], 0);
+    assert_eq!(keep_json["resume_entries_removed"], 1);
+    assert!(!tmp_ovt.exists());
+    assert!(stale_manifest.exists());
+
+    // Active resume record for PendingGame MUST still be intact!
+    let db = era_store::StateDb::open(&data_dir.join("state.db")).unwrap();
+    assert_eq!(
+        db.load_resumed_chunks("PendingGame", "b2").unwrap().len(),
+        1
+    );
+    assert!(
+        db.load_resumed_chunks("CleanDemo", "b1")
+            .unwrap()
+            .is_empty()
+    );
+    drop(db);
+
+    // 3. Full cleanup with --clear-resume deletes stale manifest + remaining resume records,
+    //    while preserving CleanDemo's active manifest so `era verify` still succeeds!
+    let full = Command::new(era_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "cleanup",
+            "--clear-resume",
+        ])
+        .output()
+        .unwrap();
+    assert!(full.status.success());
+    let full_json: serde_json::Value = serde_json::from_slice(&full.stdout).unwrap();
+    assert_eq!(full_json["stale_manifests_removed"], 1);
+    assert_eq!(full_json["resume_entries_removed"], 1);
+    assert!(!stale_manifest.exists());
+
+    let db = era_store::StateDb::open(&data_dir.join("state.db")).unwrap();
+    assert!(
+        db.load_resumed_chunks("PendingGame", "b2")
+            .unwrap()
+            .is_empty()
+    );
+    drop(db);
+
+    // Verify CleanDemo still verifies cleanly after cleanup!
+    let ver = Command::new(era_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "verify",
+            "CleanDemo",
+        ])
+        .output()
+        .unwrap();
+    assert!(ver.status.success());
+}

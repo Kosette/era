@@ -58,8 +58,10 @@ era launch <app> --wine wine --wine-prefix ~/.wine -- -windowed
 era list-saves [app]               # List cloud save snapshots
 era download-saves [app]           # Backup cloud saves locally
 era sync-saves [app]               # Bidirectional timestamp-aware cloud save sync
+era clean-saves [app] [--dry-run]  # Remove broken cloud save manifests & orphaned chunks
 
 # Utilities
+era cleanup [--dry-run]            # Remove stale manifests, tmp files, and vacuum DB
 era alias add <app> <alias>        # Manage short aliases in config.toml
 era config init | show | path      # Manage config.toml
 era completions bash|zsh|fish      # Generate shell completions
