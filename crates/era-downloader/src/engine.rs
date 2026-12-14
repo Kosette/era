@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use era_manifest::Chunk;
 use futures::stream::{self, StreamExt};
-use rand::Rng;
+use rand::RngExt;
 use reqwest::Client;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
@@ -238,7 +238,7 @@ async fn process_single_chunk(
 
         if attempt > 0 {
             let base_ms = 250u64.saturating_mul(1u64 << (attempt.min(5) - 1));
-            let jitter = rand::thread_rng().gen_range(0..150);
+            let jitter = rand::rng().random_range(0..150);
             tokio::time::sleep(Duration::from_millis(base_ms + jitter)).await;
             if *cancel_rx.borrow() {
                 return Err(DownloaderError::Cancelled);

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
-use aes_gcm::aead::AeadInPlace;
+use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce, Tag};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -343,15 +343,15 @@ pub(crate) fn decrypt_aes_gcm_in_place(
             guid: key_id.to_string(),
         }
     })?);
-    let nonce = Nonce::from_slice(nonce_bytes);
-    let tag = Tag::from_slice(tag_bytes);
+    let nonce = Nonce::try_from(nonce_bytes).map_err(|_| ManifestError::DecryptionFailed)?;
+    let tag = Tag::from(*tag_bytes);
 
     match key_bytes.len() {
         32 => {
             let cipher = Aes256Gcm::new_from_slice(&key_bytes)
                 .map_err(|_| ManifestError::DecryptionFailed)?;
             cipher
-                .decrypt_in_place_detached(nonce, b"", buf, tag)
+                .decrypt_inout_detached(&nonce, b"", buf.into(), &tag)
                 .map_err(|_| ManifestError::DecryptionFailed)?;
             Ok(())
         }
@@ -359,7 +359,7 @@ pub(crate) fn decrypt_aes_gcm_in_place(
             let cipher = Aes128Gcm::new_from_slice(&key_bytes)
                 .map_err(|_| ManifestError::DecryptionFailed)?;
             cipher
-                .decrypt_in_place_detached(nonce, b"", buf, tag)
+                .decrypt_inout_detached(&nonce, b"", buf.into(), &tag)
                 .map_err(|_| ManifestError::DecryptionFailed)?;
             Ok(())
         }

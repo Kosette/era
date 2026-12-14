@@ -23,7 +23,7 @@ pub use rolling_hash::rolling_hash;
 mod tests {
     use std::collections::HashMap;
 
-    use aes_gcm::aead::AeadInPlace;
+    use aes_gcm::aead::AeadInOut;
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
     use sha1::{Digest, Sha1};
     use zeroize::Zeroizing;
@@ -79,11 +79,11 @@ mod tests {
             enc.finish().unwrap()
         };
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let nonce = Nonce::try_from(&sha[..12]).unwrap();
         let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&sha[..12]), b"", &mut enc_buf)
+            .encrypt_inout_detached(&nonce, b"", enc_buf.as_mut_slice().into())
             .unwrap();
-        let mut tag_arr = [0u8; 16];
-        tag_arr.copy_from_slice(&tag);
+        let tag_arr: [u8; 16] = tag.into();
 
         let chunk = Chunk {
             header: ChunkHeader {
