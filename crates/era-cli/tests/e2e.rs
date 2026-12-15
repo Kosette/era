@@ -244,6 +244,8 @@ async fn cli_full_lifecycle_install_verify_launch_move_repair_uninstall() {
             "install",
             "DemoApp",
             "--repair",
+            "--disk-mode",
+            "hdd",
             "--manifest",
             manifest_file.to_str().unwrap(),
             "--base-url",

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 pub use auth::AuthStore;
-pub use config::{EraConfig, GameConfig, GeneralConfig, LaunchConfig};
+pub use config::{DiskModeConfig, EraConfig, GameConfig, GeneralConfig, LaunchConfig};
 pub use db::{InstalledGame, LibraryGame, SCHEMA_VERSION, StateDb};
 pub use error::{Result, StoreError};
 pub use lock::OpsLock;
@@ -194,5 +194,24 @@ mod tests {
 
         // Re-acquiring after drop must succeed cleanly.
         let _lock2 = OpsLock::try_acquire(&paths).unwrap();
+    }
+
+    #[test]
+    fn config_disk_mode_defaults_to_ssd_and_roundtrips_hdd() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        // Legacy config without `disk_mode` must default cleanly to `Ssd`.
+        std::fs::write(&cfg_path, "[general]\nmax_concurrency = 8\n").unwrap();
+        let loaded = EraConfig::load(&cfg_path).unwrap();
+        assert_eq!(loaded.general.max_concurrency, 8);
+        assert_eq!(loaded.general.disk_mode, DiskModeConfig::Ssd);
+
+        // Explicit `hdd` mode saves and reloads cleanly.
+        let mut updated = loaded;
+        updated.general.disk_mode = DiskModeConfig::Hdd;
+        updated.save(&cfg_path).unwrap();
+        let reloaded = EraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.general.disk_mode, DiskModeConfig::Hdd);
     }
 }

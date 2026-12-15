@@ -20,6 +20,14 @@ pub struct EraConfig {
     pub aliases: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskModeConfig {
+    #[default]
+    Ssd,
+    Hdd,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneralConfig {
     #[serde(default = "default_install_dir")]
@@ -34,6 +42,8 @@ pub struct GeneralConfig {
     pub dl_timeout_secs: u64,
     #[serde(default)]
     pub disable_https: bool,
+    #[serde(default)]
+    pub disk_mode: DiskModeConfig,
     #[serde(default)]
     pub preferred_cdn: Option<String>,
     #[serde(default = "default_locale")]
@@ -51,6 +61,7 @@ impl Default for GeneralConfig {
             api_timeout_secs: default_api_timeout(),
             dl_timeout_secs: default_dl_timeout(),
             disable_https: false,
+            disk_mode: DiskModeConfig::Ssd,
             preferred_cdn: None,
             locale: default_locale(),
             default_platform: default_platform(),

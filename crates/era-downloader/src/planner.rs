@@ -59,11 +59,22 @@ pub struct PlannedFile {
     pub total_slices: usize,
 }
 
+/// Maximum forward intra-file offset jump (16 MiB) allowed when coalescing multiple
+/// occurrences of the same chunk within a single file. Larger jumps are scheduled at
+/// their sequential offset to prevent Windows NTFS ValidDataLength (VDL) zero-fill stalls.
+const MAX_INTRA_FILE_VDL_JUMP: u64 = 16 * 1024 * 1024;
+
+/// Maximum contiguous byte length merged into a single `LocalCopySlice` (4 MiB).
+const MAX_COALESCED_COPY_BYTES: u32 = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct PlannedChunk {
     pub info: ChunkInfo,
     pub cdn_path: String,
     pub targets: Vec<WriteSlice>,
+    /// True when this chunk's GUID appears in multiple scheduled steps and should be
+    /// retained in the bounded in-RAM hot-chunk cache until its final occurrence completes.
+    pub cache_for_reuse: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +112,32 @@ fn staging_rel_path_for(rel_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Sorts `slices` by destination offset and merges contiguous `(src_offset, dst_offset)`
+/// runs up to [`MAX_COALESCED_COPY_BYTES`] to reduce syscall overhead and HDD seeking.
+fn coalesce_local_copies(mut slices: Vec<LocalCopySlice>) -> Vec<LocalCopySlice> {
+    if slices.len() <= 1 {
+        return slices;
+    }
+    slices.sort_by_key(|s| (s.dst_offset, s.src_offset));
+    let mut merged: Vec<LocalCopySlice> = Vec::with_capacity(slices.len());
+    for slice in slices {
+        if slice.len == 0 {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && last.src_offset.checked_add(u64::from(last.len)) == Some(slice.src_offset)
+            && last.dst_offset.checked_add(u64::from(last.len)) == Some(slice.dst_offset)
+            && let Some(combined) = last.len.checked_add(slice.len)
+            && combined <= MAX_COALESCED_COPY_BYTES
+        {
+            last.len = combined;
+            continue;
+        }
+        merged.push(slice);
+    }
+    merged
+}
+
 /// Returns the byte length of `rel` under `install_dir` ONLY if it is a regular,
 /// non-symlink file contained within `install_dir` (no symlink ancestor directories).
 fn regular_file_len_contained(install_dir: &Path, rel: &Path) -> Result<Option<u64>> {
@@ -111,6 +148,11 @@ fn regular_file_len_contained(install_dir: &Path, rel: &Path) -> Result<Option<u
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+struct RawChunkStep {
+    guid: Guid,
+    targets: Vec<WriteSlice>,
 }
 
 pub fn build_install_plan(
@@ -217,8 +259,7 @@ pub fn build_install_plan(
     let mut planned_files: Vec<PlannedFile> = Vec::new();
     let mut empty_files: Vec<PathBuf> = Vec::new();
     let mut symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut chunk_slices: HashMap<Guid, Vec<WriteSlice>> = HashMap::new();
-    let mut chunk_order: Vec<Guid> = Vec::new();
+    let mut raw_steps: Vec<RawChunkStep> = Vec::new();
     let mut chunk_seen: HashSet<Guid> = HashSet::new();
     let mut resumed_finalized_chunks: HashSet<Guid> = HashSet::new();
 
@@ -313,28 +354,53 @@ pub fn build_install_plan(
             }
         }
 
+        let local_copies = coalesce_local_copies(local_copies);
         let file_id = planned_files.len();
         let mut download_slices_for_file = 0usize;
 
-        for (idx, cp) in fm.chunk_parts.iter().enumerate() {
-            if reused_part_indices.contains(&idx) {
-                continue;
-            }
+        // Schedule remaining chunk parts in ascending file_offset order.
+        // Only merge repeated chunks within the same file when their offsets stay within
+        // `MAX_INTRA_FILE_VDL_JUMP`; distant or cross-file repeats get their own sequential
+        // step and are served from the engine's bounded hot-chunk cache.
+        let mut pending_parts: Vec<&era_manifest::ChunkPart> = fm
+            .chunk_parts
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !reused_part_indices.contains(idx))
+            .map(|(_, cp)| cp)
+            .collect();
+        pending_parts.sort_by_key(|cp| cp.file_offset);
+
+        let mut open_intra_file_steps: HashMap<Guid, (usize, u64)> = HashMap::new();
+
+        for cp in pending_parts {
             if !chunk_map.contains_key(&cp.guid) {
                 return Err(DownloaderError::MissingChunkInManifest {
                     guid: cp.guid.to_dashed_lower(),
                     file: fm.filename.clone(),
                 });
             }
-            if chunk_seen.insert(cp.guid) {
-                chunk_order.push(cp.guid);
-            }
-            chunk_slices.entry(cp.guid).or_default().push(WriteSlice {
+            chunk_seen.insert(cp.guid);
+            let ws = WriteSlice {
                 file_id,
                 file_offset: cp.file_offset,
                 chunk_offset: cp.offset,
                 len: cp.size,
-            });
+            };
+
+            if let Some((step_idx, last_offset)) = open_intra_file_steps.get_mut(&cp.guid)
+                && cp.file_offset.saturating_sub(*last_offset) <= MAX_INTRA_FILE_VDL_JUMP
+            {
+                raw_steps[*step_idx].targets.push(ws);
+                *last_offset = cp.file_offset;
+            } else {
+                let step_idx = raw_steps.len();
+                raw_steps.push(RawChunkStep {
+                    guid: cp.guid,
+                    targets: vec![ws],
+                });
+                open_intra_file_steps.insert(cp.guid, (step_idx, cp.file_offset));
+            }
             download_slices_for_file += 1;
         }
 
@@ -352,7 +418,7 @@ pub fn build_install_plan(
     }
 
     // Filter out chunks safely resumable from the SQLite resume journal:
-    // A chunk is skipped ONLY if every target PlannedFile has no local_copies and already has
+    // A step is skipped ONLY if every target PlannedFile has no local_copies and already has
     // an intact, non-symlink `.era.tmp` staging file of exact expected `file_size`.
     let staging_intact: Vec<bool> = planned_files
         .iter()
@@ -365,44 +431,61 @@ pub fn build_install_plan(
         })
         .collect::<Result<Vec<bool>>>()?;
 
-    let mut chunks: Vec<PlannedChunk> = Vec::with_capacity(chunk_order.len());
-    for guid in chunk_order {
-        let targets = chunk_slices.remove(&guid).unwrap_or_default();
-        let guid_str = guid.to_dashed_lower();
+    let mut active_steps: Vec<RawChunkStep> = Vec::with_capacity(raw_steps.len());
+    let mut resumed_guids: HashSet<Guid> = HashSet::new();
 
+    for step in raw_steps {
+        let guid_str = step.guid.to_dashed_lower();
         let can_skip = !opts.force
             && opts.resumed_chunks.contains(&guid_str)
-            && targets.iter().all(|ws| staging_intact[ws.file_id]);
+            && step.targets.iter().all(|ws| staging_intact[ws.file_id]);
 
         if can_skip {
-            summary.chunks_resumed += 1;
-            for ws in &targets {
+            resumed_guids.insert(step.guid);
+            for ws in &step.targets {
                 planned_files[ws.file_id].total_slices =
                     planned_files[ws.file_id].total_slices.saturating_sub(1);
                 planned_files[ws.file_id].resume_existing_staging = true;
             }
             continue;
         }
+        active_steps.push(step);
+    }
 
-        let info = (*chunk_map.get(&guid).expect("validated chunk exists")).clone();
+    // Count how many active steps reference each unique GUID so only genuinely repeated
+    // chunks are eligible for the bounded hot-chunk cache.
+    let mut guid_occurrences: HashMap<Guid, usize> = HashMap::new();
+    for step in &active_steps {
+        *guid_occurrences.entry(step.guid).or_insert(0) += 1;
+    }
+
+    let mut counted_download_guids: HashSet<Guid> = HashSet::new();
+    let mut chunks: Vec<PlannedChunk> = Vec::with_capacity(active_steps.len());
+    for step in active_steps {
+        let info = (*chunk_map.get(&step.guid).expect("validated chunk exists")).clone();
         let cdn_path = info.cdn_path(new_manifest.meta.feature_level);
-        summary.download_size_compressed += info.file_size.max(0) as u64;
-        summary.download_size_uncompressed += u64::from(info.window_size);
+        if counted_download_guids.insert(step.guid) {
+            summary.download_size_compressed += info.file_size.max(0) as u64;
+            summary.download_size_uncompressed += u64::from(info.window_size);
+        }
+        let cache_for_reuse = guid_occurrences.get(&step.guid).copied().unwrap_or(0) > 1;
         chunks.push(PlannedChunk {
             info,
             cdn_path,
-            targets,
+            targets: step.targets,
+            cache_for_reuse,
         });
     }
 
     for g in resumed_finalized_chunks {
         if !chunk_seen.contains(&g) {
-            summary.chunks_resumed += 1;
+            resumed_guids.insert(g);
         }
     }
+    summary.chunks_resumed = resumed_guids.len();
 
-    // In concurrent scatter-write mode, all staged files may exist on disk simultaneously
-    // before old files are replaced. Resumed `.era.tmp` files already occupy their bytes.
+    // Conservative disk-space estimate: all staged files may exist alongside old files
+    // before final rename. Resumed `.era.tmp` files already occupy their bytes.
     let mut concurrent_peak_bytes = 0u64;
     for pf in &planned_files {
         if !pf.resume_existing_staging {
@@ -410,7 +493,7 @@ pub fn build_install_plan(
         }
     }
 
-    summary.chunks_to_download = chunks.len();
+    summary.chunks_to_download = counted_download_guids.len();
     summary.disk_space_required = concurrent_peak_bytes;
 
     let mut files_to_delete: Vec<PathBuf> = Vec::new();
@@ -423,7 +506,8 @@ pub fn build_install_plan(
 
     debug!(
         files = planned_files.len(),
-        chunks = chunks.len(),
+        unique_chunks = summary.chunks_to_download,
+        scheduled_steps = chunks.len(),
         resumed = summary.chunks_resumed,
         dl_bytes = summary.download_size_compressed,
         reuse_bytes = summary.reuse_size,

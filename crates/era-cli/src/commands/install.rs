@@ -8,18 +8,22 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use era_api::EpicClient;
 use era_downloader::{
-    DownloadConfig, DownloadStats, DownloaderError, InstallPlan, PlanOptions, VerifyProgress,
-    build_install_plan, check_free_space, execute_install_plan, move_directory,
+    DiskMode, DownloadConfig, DownloadStats, DownloaderError, InstallPlan, PlanOptions,
+    VerifyProgress, build_install_plan, check_free_space, execute_install_plan, move_directory,
     uninstall_manifest_files, verify_manifest_files,
 };
 use era_manifest::{Manifest, sanitize_filename_component};
-use era_store::{InstalledGame, LibraryGame, load_manifest_blob, save_manifest_blob};
+use era_store::{
+    DiskModeConfig, InstalledGame, LibraryGame, load_manifest_blob, save_manifest_blob,
+};
 use indicatif::{ProgressBar, ProgressStyle};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-use crate::cli::{ImportArgs, InstallArgs, MoveArgs, RepairArgs, UninstallArgs, VerifyArgs};
+use crate::cli::{
+    CliDiskMode, ImportArgs, InstallArgs, MoveArgs, RepairArgs, UninstallArgs, VerifyArgs,
+};
 use crate::context::{AppContext, format_bytes, require_installed};
 
 struct ResolvedInstallTarget {
@@ -56,6 +60,7 @@ pub async fn cmd_repair(ctx: &mut AppContext, args: RepairArgs) -> Result<()> {
         platform: None,
         max_concurrency: args.max_concurrency,
         max_open_files: None,
+        disk_mode: args.disk_mode,
         manifest: None,
         old_manifest: None,
         base_url: None,
@@ -196,6 +201,15 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
 
+    let disk_mode = match args.disk_mode {
+        Some(CliDiskMode::Ssd) => DiskMode::Ssd,
+        Some(CliDiskMode::Hdd) => DiskMode::Hdd,
+        None => match ctx.config.general.disk_mode {
+            DiskModeConfig::Ssd => DiskMode::Ssd,
+            DiskModeConfig::Hdd => DiskMode::Hdd,
+        },
+    };
+
     let dl_cfg = DownloadConfig {
         base_urls: prepared.base_urls.clone(),
         max_concurrency: args
@@ -207,6 +221,7 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
         timeout: Duration::from_secs(ctx.config.general.dl_timeout_secs),
         max_retries: 6,
         disable_https,
+        disk_mode,
         secrets: prepared.secrets,
     };
 

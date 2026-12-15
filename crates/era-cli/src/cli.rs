@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
 #[derive(Debug, Parser)]
@@ -203,6 +203,14 @@ pub struct ListFilesArgs {
     pub hashlist: bool,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
+pub enum CliDiskMode {
+    /// Non-blocking concurrent writes optimized for NVMe/SATA SSDs (default)
+    Ssd,
+    /// Strictly sequential single-file disk writes optimized for mechanical HDDs
+    Hdd,
+}
+
 #[derive(Debug, Args)]
 pub struct InstallArgs {
     /// App name, alias, or title to install/update
@@ -227,6 +235,10 @@ pub struct InstallArgs {
     /// Maximum open file handles in scatter-write pool
     #[arg(long)]
     pub max_open_files: Option<usize>,
+
+    /// Disk I/O scheduling profile (ssd = concurrent fast path, hdd = sequential single-writer)
+    #[arg(long, value_enum)]
+    pub disk_mode: Option<CliDiskMode>,
 
     /// Override manifest with a local file path or HTTP URL
     #[arg(long)]
@@ -309,6 +321,10 @@ pub struct RepairArgs {
     /// Maximum concurrent chunk downloads
     #[arg(long)]
     pub max_concurrency: Option<usize>,
+
+    /// Disk I/O scheduling profile (ssd = concurrent fast path, hdd = sequential single-writer)
+    #[arg(long, value_enum)]
+    pub disk_mode: Option<CliDiskMode>,
 }
 
 #[derive(Debug, Args)]

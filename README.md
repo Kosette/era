@@ -4,9 +4,9 @@ A fast, lightweight, memory-safe CLI client for the Epic Games Store written in 
 
 ## Features
 
-- **Low-Memory Chunk Fan-Out Downloader**: Indexes chunks to destination file slices and scatter-writes each verified chunk directly via positional I/O over a bounded open-file LRU pool, keeping peak memory usage low (`~32–64 MiB`).
+- **Low-Memory Chunk Fan-Out Downloader & Storage-Aware I/O**: Indexes chunks with locality-aware scheduling (splitting distant repeated chunks to prevent Windows NTFS ValidDataLength zero-fill stalls, paired with a dedicated 16 MiB hot-chunk cache), preallocates target files via OS allocation APIs, and writes over a bounded open-file LRU pool (`~32–64 MiB` peak RAM). Supports SSD-optimized concurrent writes by default (`--disk-mode ssd`) and a sequential single-writer mode for mechanical HDDs (`--disk-mode hdd` or `disk_mode = "hdd"` in `config.toml`).
 - **HTTP/2 Async Concurrency & CDN Failover**: Built on `tokio` + `reqwest` (`rustls`, HTTP/2) with jittered exponential backoff and automatic mirror failover on transport errors, 5xx responses, or hash mismatches.
-- **Unified Atomic Staging, Delta Patching & Chunk-Level Resume**: Writes every file into an atomic `.era.tmp` staging file before committing (protecting existing files during overwrites and updates), reuses unchanged chunks directly from disk, and journals completed chunks in SQLite WAL (`state.db`) for crash-safe resumption.
+- **Unified Atomic Staging, Delta Patching & Chunk-Level Resume**: Writes every file into an atomic `.era.tmp` staging file before committing (protecting existing files during overwrites and updates), coalesces adjacent reused chunks from local disk, and journals completed chunks in SQLite WAL (`state.db`) for crash-safe resumption.
 - **Cryptographic Integrity & Security Hardening**:
   - Supports binary (v12–v24, including v22+ AES-GCM encrypted manifests/chunks) and legacy JSON manifests.
   - Mandatory SHA-1 and rolling-hash verification on every chunk before writing to disk, with bounded decompression limits.
@@ -34,7 +34,8 @@ era info <app_or_manifest>         # Inspect metadata, download/install sizes & 
 era list-files <app> --hashlist    # List manifest files or sha1sum-compatible hashes
 
 # Install, Update, Verify & Manage
-era install <app>                  # Fresh install or chunk-reusing delta update
+era install <app>                  # Fresh install or chunk-reusing delta update (default SSD mode)
+era install <app> --disk-mode hdd  # Sequential single-writer mode for mechanical HDDs
 era install <app> --dry-run        # Preview download & disk space plan (supports --json)
 era install <app> --no-https       # Plaintext HTTP downloads (e.g. LanCache)
 era verify <app>                   # Parallel SHA-1 & symlink integrity verification

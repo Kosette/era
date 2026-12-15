@@ -5,7 +5,7 @@ pub mod planner;
 pub mod verify;
 pub mod writer;
 
-pub use engine::{DownloadConfig, DownloadStats, StatsSnapshot, execute_install_plan};
+pub use engine::{DiskMode, DownloadConfig, DownloadStats, StatsSnapshot, execute_install_plan};
 pub use error::{DownloaderError, Result};
 pub use fs_ops::{
     check_existing_path_contained, check_free_space, clear_readonly, ensure_safe_parent_dirs,
@@ -586,5 +586,371 @@ mod tests {
             std::fs::read(install_dir.join("important.dat")).unwrap(),
             b"keep_intact"
         );
+    }
+
+    #[tokio::test]
+    async fn far_shared_chunk_splits_for_vdl_safety_hits_hot_cache_and_journals_once() {
+        // Construct a 19 MiB file where `c_shared` appears at offset 0 and again at offset 18 MiB
+        // (> 16 MiB MAX_INTRA_FILE_VDL_JUMP), plus a second file also referencing `c_shared`.
+        let one_mib = 1024 * 1024usize;
+        let shared_data = vec![0xA5u8; one_mib];
+        let filler_data = vec![0x3Cu8; one_mib];
+
+        let c_shared = Chunk::from_data(shared_data.clone(), true).unwrap();
+        let c_filler = Chunk::from_data(filler_data.clone(), true).unwrap();
+        let shared_wire = c_shared.serialize(true).unwrap();
+        let filler_wire = c_filler.serialize(true).unwrap();
+
+        let ci_shared = ChunkInfo {
+            guid: c_shared.header.guid,
+            rolling_hash: c_shared.header.rolling_hash,
+            sha_hash: c_shared.header.sha_hash.unwrap(),
+            group_num: c_shared.header.guid.computed_group_num(),
+            window_size: c_shared.data.len() as u32,
+            file_size: shared_wire.len() as i64,
+            secret_guid: None,
+            window_size_compressed: 0,
+            encryption_tag: None,
+        };
+        let ci_filler = ChunkInfo {
+            guid: c_filler.header.guid,
+            rolling_hash: c_filler.header.rolling_hash,
+            sha_hash: c_filler.header.sha_hash.unwrap(),
+            group_num: c_filler.header.guid.computed_group_num(),
+            window_size: c_filler.data.len() as u32,
+            file_size: filler_wire.len() as i64,
+            secret_guid: None,
+            window_size_compressed: 0,
+            encryption_tag: None,
+        };
+
+        let mut big_parts = Vec::with_capacity(19);
+        let mut big_hasher = Sha1::new();
+        big_parts.push(ChunkPart {
+            guid: ci_shared.guid,
+            offset: 0,
+            size: one_mib as u32,
+            file_offset: 0,
+        });
+        big_hasher.update(&shared_data);
+        for i in 1..18u64 {
+            big_parts.push(ChunkPart {
+                guid: ci_filler.guid,
+                offset: 0,
+                size: one_mib as u32,
+                file_offset: i * one_mib as u64,
+            });
+            big_hasher.update(&filler_data);
+        }
+        big_parts.push(ChunkPart {
+            guid: ci_shared.guid,
+            offset: 0,
+            size: one_mib as u32,
+            file_offset: 18 * one_mib as u64,
+        });
+        big_hasher.update(&shared_data);
+
+        let mut manifest = Manifest::default();
+        manifest.meta.feature_level = 18;
+        manifest.meta.app_name = "VdlSafeApp".into();
+        manifest.chunks.push(ci_shared.clone());
+        manifest.chunks.push(ci_filler.clone());
+        manifest.files.push(FileManifest {
+            filename: "a_big.pak".into(),
+            sha_hash: big_hasher.finalize().into(),
+            file_size: (19 * one_mib) as u64,
+            chunk_parts: big_parts,
+            ..Default::default()
+        });
+        manifest.files.push(FileManifest {
+            filename: "b_second.bin".into(),
+            sha_hash: Sha1::digest(&shared_data).into(),
+            file_size: one_mib as u64,
+            chunk_parts: vec![ChunkPart {
+                guid: ci_shared.guid,
+                offset: 0,
+                size: one_mib as u32,
+                file_offset: 0,
+            }],
+            ..Default::default()
+        });
+
+        let shared_path = ci_shared.cdn_path(18);
+        let filler_path = ci_filler.cdn_path(18);
+
+        for mode in [DiskMode::Hdd, DiskMode::Ssd] {
+            let tmp = TempDir::new().unwrap();
+            let install_dir = tmp.path().join("install");
+            std::fs::create_dir_all(&install_dir).unwrap();
+
+            let plan =
+                build_install_plan(&install_dir, &manifest, None, &PlanOptions::default()).unwrap();
+
+            // `c_shared` must be split into 3 steps: (a_big@0), (a_big@18MiB), (b_second@0);
+            // `c_filler` stays merged in 1 step (1 MiB contiguous steps <= 16 MiB threshold).
+            assert_eq!(plan.summary.chunks_to_download, 2);
+            assert_eq!(plan.chunks.len(), 4);
+            assert_eq!(plan.chunks[0].info.guid, ci_shared.guid);
+            assert!(plan.chunks[0].cache_for_reuse);
+            assert_eq!(plan.chunks[1].info.guid, ci_filler.guid);
+            assert!(!plan.chunks[1].cache_for_reuse);
+            assert_eq!(plan.chunks[2].info.guid, ci_shared.guid);
+            assert!(plan.chunks[2].cache_for_reuse);
+            assert_eq!(plan.chunks[3].info.guid, ci_shared.guid);
+            assert!(plan.chunks[3].cache_for_reuse);
+
+            // Track exact HTTP GET counts per chunk path.
+            let shared_hits = Arc::new(AtomicUsize::new(0));
+            let shared_hits_srv = Arc::clone(&shared_hits);
+            let shared_path_srv = shared_path.clone();
+            let mut blobs = HashMap::new();
+            blobs.insert(shared_path.clone(), shared_wire.clone());
+            blobs.insert(filler_path.clone(), filler_wire.clone());
+            let blobs = Arc::new(blobs);
+
+            let app = Router::new().route(
+                "/{*rest}",
+                get(move |AxumPath(rest): AxumPath<String>| {
+                    let blobs = Arc::clone(&blobs);
+                    let shared_hits = Arc::clone(&shared_hits_srv);
+                    let shared_path = shared_path_srv.clone();
+                    async move {
+                        if rest == shared_path {
+                            shared_hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        match blobs.get(&rest) {
+                            Some(b) => (StatusCode::OK, b.clone()),
+                            None => (StatusCode::NOT_FOUND, Vec::new()),
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let cdn_url = format!("http://{addr}");
+
+            let (rtx, mut rrx) = mpsc::unbounded_channel();
+            let (_ct, cr) = watch::channel(false);
+            let stats = Arc::new(DownloadStats::default());
+            execute_install_plan(
+                plan,
+                DownloadConfig {
+                    base_urls: vec![cdn_url],
+                    max_concurrency: if mode == DiskMode::Hdd { 1 } else { 4 },
+                    disk_mode: mode,
+                    ..Default::default()
+                },
+                Arc::clone(&stats),
+                Some(rtx),
+                cr,
+            )
+            .await
+            .unwrap();
+
+            // In sequential HDD mode with concurrency=1, step 0 populates hot cache before
+            // steps 2 & 3 start, so `c_shared` must be fetched over HTTP exactly ONCE!
+            if mode == DiskMode::Hdd {
+                assert_eq!(shared_hits.load(Ordering::SeqCst), 1);
+            }
+
+            // Regardless of mode, resume journal must record each unique GUID exactly ONCE.
+            let mut resumed_list = Vec::new();
+            while let Ok(g) = rrx.try_recv() {
+                resumed_list.push(g);
+            }
+            assert_eq!(resumed_list.len(), 2);
+            let resumed_set: HashSet<String> = resumed_list.into_iter().collect();
+            assert!(resumed_set.contains(&ci_shared.guid.to_dashed_lower()));
+            assert!(resumed_set.contains(&ci_filler.guid.to_dashed_lower()));
+            assert_eq!(stats.snapshot().chunks_completed, 2);
+
+            let report = verify_manifest_files(&install_dir, &manifest, None).unwrap();
+            assert!(
+                report.is_valid(),
+                "verify failed in {:?} mode: {:?}",
+                mode,
+                report
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adjacent_local_copies_are_coalesced_and_verified_in_ssd_and_hdd_modes() {
+        let block = 32 * 1024usize;
+        let b1 = vec![0x11u8; block];
+        let b2 = vec![0x22u8; block];
+        let b3 = vec![0x33u8; block];
+        let b4_old = vec![0x44u8; block];
+        let b4_new = vec![0x99u8; block];
+
+        let c1 = Chunk::from_data(b1.clone(), true).unwrap();
+        let c2 = Chunk::from_data(b2.clone(), true).unwrap();
+        let c3 = Chunk::from_data(b3.clone(), true).unwrap();
+        let c4_old = Chunk::from_data(b4_old.clone(), true).unwrap();
+        let c4_new = Chunk::from_data(b4_new.clone(), true).unwrap();
+
+        let make_ci = |c: &Chunk| -> (ChunkInfo, Vec<u8>) {
+            let wire = c.serialize(true).unwrap();
+            (
+                ChunkInfo {
+                    guid: c.header.guid,
+                    rolling_hash: c.header.rolling_hash,
+                    sha_hash: c.header.sha_hash.unwrap(),
+                    group_num: c.header.guid.computed_group_num(),
+                    window_size: c.data.len() as u32,
+                    file_size: wire.len() as i64,
+                    secret_guid: None,
+                    window_size_compressed: 0,
+                    encryption_tag: None,
+                },
+                wire,
+            )
+        };
+
+        let (ci1, _) = make_ci(&c1);
+        let (ci2, _) = make_ci(&c2);
+        let (ci3, _) = make_ci(&c3);
+        let (ci4_old, _) = make_ci(&c4_old);
+        let (ci4_new, wire_new) = make_ci(&c4_new);
+
+        let mut old_bytes = Vec::with_capacity(block * 4);
+        old_bytes.extend_from_slice(&b1);
+        old_bytes.extend_from_slice(&b2);
+        old_bytes.extend_from_slice(&b3);
+        old_bytes.extend_from_slice(&b4_old);
+
+        let mut new_bytes = Vec::with_capacity(block * 4);
+        new_bytes.extend_from_slice(&b1);
+        new_bytes.extend_from_slice(&b2);
+        new_bytes.extend_from_slice(&b3);
+        new_bytes.extend_from_slice(&b4_new);
+
+        let mut old_manifest = Manifest::default();
+        old_manifest.meta.feature_level = 18;
+        old_manifest.chunks = vec![ci1.clone(), ci2.clone(), ci3.clone(), ci4_old.clone()];
+        old_manifest.files.push(FileManifest {
+            filename: "archive.pak".into(),
+            sha_hash: Sha1::digest(&old_bytes).into(),
+            file_size: old_bytes.len() as u64,
+            chunk_parts: vec![
+                ChunkPart {
+                    guid: ci1.guid,
+                    offset: 0,
+                    size: block as u32,
+                    file_offset: 0,
+                },
+                ChunkPart {
+                    guid: ci2.guid,
+                    offset: 0,
+                    size: block as u32,
+                    file_offset: block as u64,
+                },
+                ChunkPart {
+                    guid: ci3.guid,
+                    offset: 0,
+                    size: block as u32,
+                    file_offset: (2 * block) as u64,
+                },
+                ChunkPart {
+                    guid: ci4_old.guid,
+                    offset: 0,
+                    size: block as u32,
+                    file_offset: (3 * block) as u64,
+                },
+            ],
+            ..Default::default()
+        });
+
+        let mut new_manifest = Manifest::default();
+        new_manifest.meta.feature_level = 18;
+        new_manifest.chunks = vec![ci1.clone(), ci2.clone(), ci3.clone(), ci4_new.clone()];
+        new_manifest.files.push(FileManifest {
+            filename: "archive.pak".into(),
+            sha_hash: Sha1::digest(&new_bytes).into(),
+            file_size: new_bytes.len() as u64,
+            chunk_parts: vec![
+                ChunkPart {
+                    guid: ci1.guid,
+                    offset: 0,
+                    size: block as u32,
+                    file_offset: 0,
+                },
+                ChunkPart {
+                    guid: ci2.guid,
+                    offset: 0,
+                    size: block as u32,
+                    file_offset: block as u64,
+                },
+                ChunkPart {
+                    guid: ci3.guid,
+                    offset: 0,
+                    size: block as u32,
+                    file_offset: (2 * block) as u64,
+                },
+                ChunkPart {
+                    guid: ci4_new.guid,
+                    offset: 0,
+                    size: block as u32,
+                    file_offset: (3 * block) as u64,
+                },
+            ],
+            ..Default::default()
+        });
+
+        let mut blobs = HashMap::new();
+        blobs.insert(ci4_new.cdn_path(18), wire_new);
+        let cdn = start_cdn(Arc::new(MockCdn {
+            blobs,
+            flaky_path: None,
+            flaky_hits: AtomicUsize::new(0),
+        }))
+        .await;
+
+        for mode in [DiskMode::Ssd, DiskMode::Hdd] {
+            let tmp = TempDir::new().unwrap();
+            let install_dir = tmp.path().join("game");
+            std::fs::create_dir_all(&install_dir).unwrap();
+            std::fs::write(install_dir.join("archive.pak"), &old_bytes).unwrap();
+
+            let plan = build_install_plan(
+                &install_dir,
+                &new_manifest,
+                Some(&old_manifest),
+                &PlanOptions::default(),
+            )
+            .unwrap();
+
+            // 3 adjacent reused chunks MUST be coalesced into 1 contiguous LocalCopySlice!
+            assert_eq!(plan.files.len(), 1);
+            assert_eq!(plan.files[0].local_copies.len(), 1);
+            assert_eq!(plan.files[0].local_copies[0].src_offset, 0);
+            assert_eq!(plan.files[0].local_copies[0].dst_offset, 0);
+            assert_eq!(plan.files[0].local_copies[0].len, (3 * block) as u32);
+            assert_eq!(plan.summary.reuse_size, (3 * block) as u64);
+            assert_eq!(plan.summary.chunks_to_download, 1);
+
+            let (_ct, cr) = watch::channel(false);
+            execute_install_plan(
+                plan,
+                DownloadConfig {
+                    base_urls: vec![cdn.clone()],
+                    disk_mode: mode,
+                    ..Default::default()
+                },
+                Arc::new(DownloadStats::default()),
+                None,
+                cr,
+            )
+            .await
+            .unwrap();
+
+            let report = verify_manifest_files(&install_dir, &new_manifest, None).unwrap();
+            assert!(report.is_valid(), "verify failed in {:?} mode", mode);
+        }
     }
 }

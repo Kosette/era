@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use era_manifest::ManifestError;
+use fs2::FileExt as Fs2FileExt;
 use lru::LruCache;
+use tracing::debug;
 
 use crate::error::{DownloaderError, Result};
 use crate::fs_ops::{
@@ -182,7 +184,7 @@ impl ScatterWriter {
         let slot = &self.slots[file_id];
         let (safe_staging, _) = self.resolve_safe_staging(&slot.plan)?;
 
-        // One-time file initialization (symlink-safe mkdir + create_new/resume + set_len).
+        // One-time file initialization (symlink-safe mkdir + create_new/resume + preallocate).
         if !slot.initialized.load(Ordering::Acquire) {
             let _guard = slot.init_lock.lock().unwrap_or_else(|e| e.into_inner());
             if !slot.initialized.load(Ordering::Relaxed) {
@@ -205,7 +207,7 @@ impl ScatterWriter {
                         .read(true)
                         .write(true)
                         .open(&safe_staging)?;
-                    f.set_len(slot.plan.file_size)?;
+                    preallocate_file(&f, slot.plan.file_size)?;
                     f
                 };
 
@@ -254,6 +256,42 @@ impl ScatterWriter {
 
         self.files_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+fn preallocate_file(file: &File, size: u64) -> std::io::Result<()> {
+    if size > 0
+        && let Err(e) = file.allocate(size)
+    {
+        if is_out_of_space(&e) {
+            return Err(e);
+        }
+        debug!(
+            size,
+            error = %e,
+            "OS preallocation unavailable for target filesystem; falling back to set_len"
+        );
+    }
+    file.set_len(size)
+}
+
+fn is_out_of_space(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // ENOSPC = 28 on Linux/macOS
+        err.raw_os_error() == Some(28)
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_DISK_FULL (112) / ERROR_HANDLE_DISK_FULL (39)
+        matches!(err.raw_os_error(), Some(39 | 112))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
     }
 }
 
