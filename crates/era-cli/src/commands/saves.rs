@@ -16,9 +16,10 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use era_api::{ApiError, EpicClient};
+use era_downloader::clear_readonly;
 use era_manifest::{
     Chunk, ChunkInfo, ChunkPart, DEFAULT_CHUNK_WINDOW, FileManifest, Manifest,
-    validate_relative_path,
+    sanitize_filename_component, validate_relative_path,
 };
 use era_store::{InstalledGame, LibraryGame};
 use futures::stream::{self, StreamExt};
@@ -90,10 +91,10 @@ pub async fn cmd_download_saves(ctx: &mut AppContext, args: DownloadSavesArgs) -
         if parts.len() < 5 {
             continue;
         }
-        let app = parts[2];
+        let app = sanitize_filename_component(parts[2]);
         let manifest_name = parts[4];
-        let stamp_dir = manifest_name.trim_end_matches(".manifest");
-        let dest = base_out.join(app).join(stamp_dir);
+        let stamp_dir = sanitize_filename_component(manifest_name.trim_end_matches(".manifest"));
+        let dest = base_out.join(&app).join(&stamp_dir);
         let Some(read_link) = &entry.read_link else {
             continue;
         };
@@ -281,9 +282,17 @@ fn resolve_save_dir(
         home.join("Library").to_string_lossy().into_owned(),
     );
 
-    let mut resolved = PathBuf::new();
-    for seg in normalized.split('/') {
+    let mut resolved = if normalized.starts_with('/') {
+        PathBuf::from("/")
+    } else {
+        PathBuf::new()
+    };
+    for (idx, seg) in normalized.split('/').enumerate() {
         if seg.is_empty() {
+            continue;
+        }
+        if idx == 0 && seg == "~" {
+            resolved.push(&home);
             continue;
         }
         let lower = seg.to_lowercase();
@@ -313,7 +322,14 @@ fn find_latest_save_manifest(
                     .ok()
                     .map(|d| d.with_timezone(&Utc))
             })
-            .unwrap_or_else(Utc::now);
+            .unwrap_or_else(|| {
+                warn!(
+                    path = %remote_path,
+                    raw = %entry.last_modified,
+                    "Failed to parse cloud save timestamp; falling back to UNIX epoch"
+                );
+                DateTime::UNIX_EPOCH
+            });
         if best.as_ref().map(|b| dt > b.2).unwrap_or(true) {
             best = Some((remote_path.clone(), link.clone(), dt));
         }
@@ -445,19 +461,36 @@ async fn download_single_save(
         let parent = target.parent().unwrap_or(dest_dir);
         fs::create_dir_all(parent)?;
 
+        let mut hasher = Sha1::new();
         let mut tmp = NamedTempFile::new_in(parent)?;
         for cp in &fm.chunk_parts {
             let data = chunk_data_map.get(&cp.guid).with_context(|| {
                 format!("Missing cloud save chunk {} for {}", cp.guid, fm.filename)
             })?;
             let start = cp.offset as usize;
-            let end = start + cp.size as usize;
+            let end = start
+                .checked_add(cp.size as usize)
+                .context("Cloud save chunk slice overflow")?;
             if end > data.len() {
                 bail!("Cloud save chunk slice out of bounds for {}", fm.filename);
             }
-            tmp.write_all(&data[start..end])?;
+            let slice = &data[start..end];
+            hasher.update(slice);
+            tmp.write_all(slice)?;
+        }
+        if fm.sha_hash != [0u8; 20] {
+            let actual: [u8; 20] = hasher.finalize().into();
+            if actual != fm.sha_hash {
+                bail!(
+                    "Cloud save file '{}' SHA-1 mismatch: expected {}, got {}",
+                    fm.filename,
+                    hex::encode(fm.sha_hash),
+                    hex::encode(actual)
+                );
+            }
         }
         tmp.as_file().sync_all()?;
+        clear_readonly(&target);
         tmp.persist(&target).map_err(|e| e.error)?;
     }
 
@@ -505,32 +538,54 @@ async fn upload_single_save(
         .create_cloud_save_upload(&lg.app_name, &names)
         .await?;
 
-    let mut uploads = Vec::new();
+    let mut chunk_uploads = Vec::new();
+    let mut manifest_uploads = Vec::new();
+    let mut matched_keys = HashSet::new();
+
     for (remote_key, entry) in resp.files {
         let Some(write_link) = entry.write_link else {
             continue;
         };
         // Match returned remote key suffix to packaged map key.
-        if let Some((_, data)) = packaged
+        if let Some((key, data)) = packaged
             .iter()
             .find(|(k, _)| remote_key.ends_with(k.as_str()))
         {
-            uploads.push((write_link, data.clone()));
+            matched_keys.insert(key.clone());
+            if key.ends_with(".manifest") {
+                manifest_uploads.push((write_link, data.clone()));
+            } else {
+                chunk_uploads.push((write_link, data.clone()));
+            }
         }
     }
 
-    let results: Vec<Result<()>> =
-        stream::iter(uploads.into_iter().map(|(url, data)| async move {
+    if matched_keys.len() != packaged.len() {
+        bail!(
+            "Epic cloud storage only returned upload links for {}/{} save blobs; aborting upload to avoid creating an incomplete snapshot.",
+            matched_keys.len(),
+            packaged.len()
+        );
+    }
+
+    // Phase 1: Upload all chunks first so a failed chunk upload never leaves a broken manifest behind.
+    let chunk_results: Vec<Result<()>> =
+        stream::iter(chunk_uploads.into_iter().map(|(url, data)| async move {
             client.upload_presigned(&url, data).await?;
             Ok(())
         }))
         .buffer_unordered(8)
         .collect()
         .await;
-
-    for r in results {
+    for r in chunk_results {
         r?;
     }
+
+    // Phase 2: Commit by uploading the manifest only after every chunk succeeded.
+    for (url, data) in manifest_uploads {
+        client.upload_presigned(&url, data).await?;
+    }
+
     Ok(())
 }
 

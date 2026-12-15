@@ -207,9 +207,6 @@ pub fn build_install_plan(
     let mut sorted_files: Vec<&era_manifest::FileManifest> = new_manifest.files.iter().collect();
     sorted_files.sort_by_cached_key(|a| a.filename.to_lowercase());
 
-    let mut peak_temp_bytes: i64 = 0;
-    let mut cur_temp_bytes: i64 = 0;
-
     for fm in sorted_files {
         // Validate every path upfront even if unchanged, so poisoned manifests fail immediately.
         let rel = validate_relative_path(&fm.filename)?;
@@ -327,17 +324,6 @@ pub fn build_install_plan(
             local_copies,
             total_slices,
         });
-
-        cur_temp_bytes += fm.file_size as i64;
-        if cur_temp_bytes > peak_temp_bytes {
-            peak_temp_bytes = cur_temp_bytes;
-        }
-        if is_changed
-            && let Some(old_map) = &old_file_map
-            && let Some(old_fm) = old_map.get(fm.filename.as_str())
-        {
-            cur_temp_bytes -= old_fm.file_size as i64;
-        }
     }
 
     // Filter out chunks that are safely resumable from the SQLite resume journal:
@@ -379,8 +365,23 @@ pub fn build_install_plan(
         });
     }
 
+    // In concurrent scatter-write mode, all staged/new files may exist on disk simultaneously
+    // before old files are replaced. Account for already-allocated bytes on resumed in-place files.
+    let mut concurrent_peak_bytes = 0u64;
+    for pf in &planned_files {
+        if pf.use_staging {
+            concurrent_peak_bytes = concurrent_peak_bytes.saturating_add(pf.file_size);
+        } else {
+            let existing = std::fs::metadata(&pf.target_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            concurrent_peak_bytes =
+                concurrent_peak_bytes.saturating_add(pf.file_size.saturating_sub(existing));
+        }
+    }
+
     summary.chunks_to_download = chunks.len();
-    summary.disk_space_required = peak_temp_bytes.max(0) as u64;
+    summary.disk_space_required = concurrent_peak_bytes;
 
     let mut files_to_delete: Vec<PathBuf> = Vec::new();
     for rem in &comp.removed {

@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use era_manifest::Manifest;
 use era_store::load_manifest_blob;
+use zeroize::Zeroizing;
 
 use crate::cli::{
     AliasAction, AliasArgs, AuthArgs, ConfigAction, ConfigArgs, InfoArgs, ListArgs, ListFilesArgs,
@@ -21,7 +22,16 @@ pub async fn cmd_auth(ctx: &mut AppContext, args: AuthArgs) -> Result<()> {
             let _ = client.invalidate_session().await;
         }
         store.delete()?;
-        println!("Logged out and removed stored credentials.");
+        if ctx.json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "logged_out",
+                }))?
+            );
+        } else {
+            println!("Logged out and removed stored credentials.");
+        }
         return Ok(());
     }
 
@@ -37,7 +47,7 @@ pub async fn cmd_auth(ctx: &mut AppContext, args: AuthArgs) -> Result<()> {
         println!("Copy the \"authorizationCode\" value from the resulting JSON page.");
         print!("Authorization code: ");
         io::stdout().flush()?;
-        let mut input = String::new();
+        let mut input = Zeroizing::new(String::new());
         io::stdin().read_line(&mut input)?;
         let code = input.trim();
         if code.is_empty() {

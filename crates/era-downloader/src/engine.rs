@@ -166,6 +166,7 @@ pub async fn execute_install_plan(
         let preferred_cdn = Arc::new(AtomicUsize::new(0));
         let concurrency = config.max_concurrency.clamp(1, 64);
         let max_retries = config.max_retries.max(1);
+        let (stop_tx, stop_rx) = watch::channel(false);
 
         let mut results = stream::iter(plan.chunks.into_iter().map(|chunk| {
             let http = http.clone();
@@ -176,6 +177,7 @@ pub async fn execute_install_plan(
             let stats = Arc::clone(&stats);
             let resume_tx = resume_tx.clone();
             let cancel_rx = cancel_rx.clone();
+            let stop_rx = stop_rx.clone();
 
             async move {
                 process_single_chunk(
@@ -188,6 +190,7 @@ pub async fn execute_install_plan(
                     stats,
                     resume_tx,
                     cancel_rx,
+                    stop_rx,
                     max_retries,
                 )
                 .await
@@ -195,8 +198,17 @@ pub async fn execute_install_plan(
         }))
         .buffer_unordered(concurrency);
 
+        let mut first_err: Option<DownloaderError> = None;
         while let Some(res) = results.next().await {
-            res?;
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+                let _ = stop_tx.send(true);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
     }
 
@@ -213,6 +225,9 @@ pub async fn execute_install_plan(
     Ok(())
 }
 
+/// Maximum compressed wire size accepted for a single chunk download (32 MiB).
+const MAX_CHUNK_WIRE_BYTES: usize = 32 * 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 async fn process_single_chunk(
     planned: PlannedChunk,
@@ -223,7 +238,8 @@ async fn process_single_chunk(
     writer: Arc<ScatterWriter>,
     stats: Arc<DownloadStats>,
     resume_tx: Option<mpsc::UnboundedSender<String>>,
-    cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
     max_retries: usize,
 ) -> Result<()> {
     let guid_str = planned.info.guid.to_dashed_lower();
@@ -232,16 +248,18 @@ async fn process_single_chunk(
     let mut last_err = String::new();
 
     for attempt in 0..max_retries {
-        if *cancel_rx.borrow() {
+        if *cancel_rx.borrow() || *stop_rx.borrow() {
             return Err(DownloaderError::Cancelled);
         }
 
         if attempt > 0 {
             let base_ms = 250u64.saturating_mul(1u64 << (attempt.min(5) - 1));
             let jitter = rand::rng().random_range(0..150);
-            tokio::time::sleep(Duration::from_millis(base_ms + jitter)).await;
-            if *cancel_rx.borrow() {
-                return Err(DownloaderError::Cancelled);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(base_ms + jitter)) => {}
+                _ = wait_cancelled(&mut cancel_rx, &mut stop_rx) => {
+                    return Err(DownloaderError::Cancelled);
+                }
             }
         }
 
@@ -249,26 +267,31 @@ async fn process_single_chunk(
         let url = format!("{}/{}", base_urls[cdn_idx], planned.cdn_path);
         debug!(%url, attempt, "Fetching chunk");
 
-        let raw_bytes = match http.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(b) => b,
-                Err(e) => {
-                    last_err = format!("body read failed from {}: {e}", base_urls[cdn_idx]);
-                    warn!(%guid_str, attempt, error = %e, "Chunk body read failed; retrying");
-                    continue;
-                }
-            },
-            Ok(resp) => {
-                let status = resp.status();
+        let fetch_res = tokio::select! {
+            res = fetch_chunk_bounded(&http, &url, MAX_CHUNK_WIRE_BYTES) => Some(res),
+            _ = wait_cancelled(&mut cancel_rx, &mut stop_rx) => None,
+        };
+
+        let raw_bytes = match fetch_res {
+            None => return Err(DownloaderError::Cancelled),
+            Some(Ok(b)) => b,
+            Some(Err(ChunkFetchErr::HttpStatus(status))) => {
                 last_err = format!("HTTP {status} from {}", base_urls[cdn_idx]);
                 warn!(%guid_str, attempt, %status, "Chunk HTTP error; failing over");
-                // Shift preferred CDN away from failing mirror.
                 if base_urls.len() > 1 {
                     preferred_cdn.store((cdn_idx + 1) % base_urls.len(), Ordering::Relaxed);
                 }
                 continue;
             }
-            Err(e) => {
+            Some(Err(ChunkFetchErr::TooLarge(limit))) => {
+                last_err = format!("chunk exceeded {limit} bytes from {}", base_urls[cdn_idx]);
+                warn!(%guid_str, attempt, limit, "Oversized chunk response; failing over");
+                if base_urls.len() > 1 {
+                    preferred_cdn.store((cdn_idx + 1) % base_urls.len(), Ordering::Relaxed);
+                }
+                continue;
+            }
+            Some(Err(ChunkFetchErr::Transport(e))) => {
                 last_err = format!("transport error from {}: {e}", base_urls[cdn_idx]);
                 warn!(%guid_str, attempt, error = %e, "Chunk transport error; retrying");
                 if base_urls.len() > 1 {
@@ -333,4 +356,65 @@ async fn process_single_chunk(
         guid: guid_str,
         reason: last_err,
     })
+}
+
+enum ChunkFetchErr {
+    HttpStatus(reqwest::StatusCode),
+    TooLarge(usize),
+    Transport(reqwest::Error),
+}
+
+async fn fetch_chunk_bounded(
+    http: &Client,
+    url: &str,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, ChunkFetchErr> {
+    let mut resp = http
+        .get(url)
+        .send()
+        .await
+        .map_err(ChunkFetchErr::Transport)?;
+    if !resp.status().is_success() {
+        return Err(ChunkFetchErr::HttpStatus(resp.status()));
+    }
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(ChunkFetchErr::TooLarge(max_bytes));
+    }
+    let init_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(2 * 1024 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(init_cap);
+    while let Some(part) = resp.chunk().await.map_err(ChunkFetchErr::Transport)? {
+        if buf.len().saturating_add(part.len()) > max_bytes {
+            return Err(ChunkFetchErr::TooLarge(max_bytes));
+        }
+        buf.extend_from_slice(&part);
+    }
+    Ok(buf)
+}
+
+async fn wait_cancelled(
+    cancel_rx: &mut watch::Receiver<bool>,
+    stop_rx: &mut watch::Receiver<bool>,
+) {
+    loop {
+        if *cancel_rx.borrow() || *stop_rx.borrow() {
+            return;
+        }
+        tokio::select! {
+            res = cancel_rx.changed() => {
+                if res.is_err() || *cancel_rx.borrow() {
+                    return;
+                }
+            }
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    return;
+                }
+            }
+        }
+    }
 }

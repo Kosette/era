@@ -18,6 +18,13 @@ const DEFAULT_USER_AGENT: &str =
 const DEFAULT_CLIENT_ID: &str = "34a02cf8f4414e29b15921876da36f9a";
 const DEFAULT_CLIENT_SECRET: &str = "daafbccc737745039dffe53d94fc76cf";
 
+/// Hard upper bounds on HTTP response payloads to guard against memory exhaustion.
+const MAX_API_JSON_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MANIFEST_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PRESIGNED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_OWNERSHIP_TOKEN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BODY_CHARS: usize = 512;
+
 #[derive(Debug, Clone)]
 pub struct ApiEndpoints {
     pub oauth_base: String,
@@ -163,22 +170,25 @@ impl EpicClient {
     }
 
     async fn oauth_token(&mut self, form: &[(&str, &str)]) -> Result<AuthSession> {
-        let url = format!("{}/account/api/oauth/token", self.endpoints.oauth_base);
+        let url = build_url(
+            &self.endpoints.oauth_base,
+            &["account", "api", "oauth", "token"],
+        )?;
         let resp = self
             .http
-            .post(&url)
+            .post(url)
             .basic_auth(&self.client_id, Some(self.client_secret.as_str()))
             .form(form)
             .send()
             .await?;
 
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = read_text_bounded(resp, MAX_API_JSON_BYTES).await?;
 
         if status.is_server_error() {
             return Err(ApiError::HttpStatus {
                 status: status.as_u16(),
-                body: text,
+                body: truncate_error_body(&text),
             });
         }
 
@@ -199,7 +209,7 @@ impl EpicClient {
         if !status.is_success() {
             return Err(ApiError::HttpStatus {
                 status: status.as_u16(),
-                body: text,
+                body: truncate_error_body(&text),
             });
         }
 
@@ -211,16 +221,19 @@ impl EpicClient {
     /// Verifies that the currently loaded access token is still valid.
     pub async fn verify_session(&mut self) -> Result<AuthSession> {
         let token = self.bearer()?.to_string();
-        let url = format!("{}/account/api/oauth/verify", self.endpoints.oauth_base);
-        let resp = self.http.get(&url).bearer_auth(&token).send().await?;
+        let url = build_url(
+            &self.endpoints.oauth_base,
+            &["account", "api", "oauth", "verify"],
+        )?;
+        let resp = self.http.get(url).bearer_auth(&token).send().await?;
 
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = read_text_bounded(resp, MAX_API_JSON_BYTES).await?;
 
         if status.is_server_error() {
             return Err(ApiError::HttpStatus {
                 status: status.as_u16(),
-                body: text,
+                body: truncate_error_body(&text),
             });
         }
 
@@ -236,7 +249,7 @@ impl EpicClient {
         if !status.is_success() {
             return Err(ApiError::HttpStatus {
                 status: status.as_u16(),
-                body: text,
+                body: truncate_error_body(&text),
             });
         }
 
@@ -292,19 +305,22 @@ impl EpicClient {
     /// Best-effort server-side session revocation on logout.
     pub async fn invalidate_session(&self) -> Result<()> {
         let token = self.bearer()?;
-        let url = format!(
-            "{}/account/api/oauth/sessions/kill/{}",
-            self.endpoints.oauth_base, token
-        );
-        let _ = self.http.delete(&url).bearer_auth(token).send().await;
+        let url = build_url(
+            &self.endpoints.oauth_base,
+            &["account", "api", "oauth", "sessions", "kill", token],
+        )?;
+        let _ = self.http.delete(url).bearer_auth(token).send().await;
         Ok(())
     }
 
     /// Requests a short-lived one-time game launch exchange code.
     pub async fn get_game_exchange_code(&self) -> Result<ExchangeCodeResponse> {
         let token = self.bearer()?;
-        let url = format!("{}/account/api/oauth/exchange", self.endpoints.oauth_base);
-        let resp = self.http.get(&url).bearer_auth(token).send().await?;
+        let url = build_url(
+            &self.endpoints.oauth_base,
+            &["account", "api", "oauth", "exchange"],
+        )?;
+        let resp = self.http.get(url).bearer_auth(token).send().await?;
         check_json(resp).await
     }
 
@@ -316,39 +332,48 @@ impl EpicClient {
     ) -> Result<Vec<u8>> {
         let token = self.bearer()?;
         let user_id = self.account_id()?;
-        let url = format!(
-            "{}/ecommerceintegration/api/public/platforms/EPIC/identities/{}/ownershipToken",
-            self.endpoints.ecommerce_base, user_id
-        );
+        let url = build_url(
+            &self.endpoints.ecommerce_base,
+            &[
+                "ecommerceintegration",
+                "api",
+                "public",
+                "platforms",
+                "EPIC",
+                "identities",
+                user_id,
+                "ownershipToken",
+            ],
+        )?;
         let pair = format!("{namespace}:{catalog_item_id}");
         let resp = self
             .http
-            .post(&url)
+            .post(url)
             .bearer_auth(token)
             .form(&[("nsCatalogItemId", pair.as_str())])
             .send()
             .await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_text_bounded(resp, 64 * 1024).await.unwrap_or_default();
             return Err(ApiError::HttpStatus {
                 status: status.as_u16(),
-                body,
+                body: truncate_error_body(&body),
             });
         }
-        Ok(resp.bytes().await?.to_vec())
+        read_bytes_bounded(resp, MAX_OWNERSHIP_TOKEN_BYTES).await
     }
 
     /// Lists all owned installable game assets for the given platform (`Windows` or `Mac`).
     pub async fn get_game_assets(&self, platform: &str, label: &str) -> Result<Vec<GameAsset>> {
         let token = self.bearer()?;
-        let url = format!(
-            "{}/launcher/api/public/assets/{}",
-            self.endpoints.launcher_base, platform
-        );
+        let url = build_url(
+            &self.endpoints.launcher_base,
+            &["launcher", "api", "public", "assets", platform],
+        )?;
         let resp = self
             .http
-            .get(&url)
+            .get(url)
             .bearer_auth(token)
             .query(&[("label", label)])
             .send()
@@ -365,10 +390,18 @@ impl EpicClient {
         catalog_item_ids: &[String],
     ) -> Result<HashMap<String, CatalogItem>> {
         let token = self.bearer()?;
-        let url = format!(
-            "{}/catalog/api/shared/namespace/{}/bulk/items",
-            self.endpoints.catalog_base, namespace
-        );
+        let url = build_url(
+            &self.endpoints.catalog_base,
+            &[
+                "catalog",
+                "api",
+                "shared",
+                "namespace",
+                namespace,
+                "bulk",
+                "items",
+            ],
+        )?;
         let mut results = HashMap::new();
 
         for chunk in catalog_item_ids.chunks(50) {
@@ -383,7 +416,7 @@ impl EpicClient {
 
             let resp = self
                 .http
-                .get(&url)
+                .get(url.clone())
                 .bearer_auth(token)
                 .query(&query)
                 .send()
@@ -405,11 +438,27 @@ impl EpicClient {
         label: &str,
     ) -> Result<ManifestDownloadInfo> {
         let token = self.bearer()?;
-        let url = format!(
-            "{}/launcher/api/public/assets/v2/platform/{}/namespace/{}/catalogItem/{}/app/{}/label/{}",
-            self.endpoints.launcher_base, platform, namespace, catalog_item_id, app_name, label
-        );
-        let resp = self.http.get(&url).bearer_auth(token).send().await?;
+        let url = build_url(
+            &self.endpoints.launcher_base,
+            &[
+                "launcher",
+                "api",
+                "public",
+                "assets",
+                "v2",
+                "platform",
+                platform,
+                "namespace",
+                namespace,
+                "catalogItem",
+                catalog_item_id,
+                "app",
+                app_name,
+                "label",
+                label,
+            ],
+        )?;
+        let resp = self.http.get(url).bearer_auth(token).send().await?;
 
         #[derive(Deserialize)]
         struct QueryParam {
@@ -448,7 +497,8 @@ impl EpicClient {
         let mut base_urls = Vec::new();
         let mut manifest_urls = Vec::new();
         for m in elem.manifests {
-            if let Some((base, _)) = m.uri.rsplit_once('/') {
+            let uri_no_query = m.uri.split('?').next().unwrap_or(&m.uri);
+            if let Some((base, _)) = uri_no_query.rsplit_once('/') {
                 let b = base.to_string();
                 if !base_urls.contains(&b) {
                     base_urls.push(b);
@@ -462,7 +512,8 @@ impl EpicClient {
                     .into_iter()
                     .map(|p| format!("{}={}", p.name, p.value))
                     .collect();
-                manifest_urls.push(format!("{}?{}", m.uri, qp.join("&")));
+                let sep = if m.uri.contains('?') { '&' } else { '?' };
+                manifest_urls.push(format!("{}{}{}", m.uri, sep, qp.join("&")));
             }
         }
 
@@ -494,6 +545,8 @@ impl EpicClient {
         disable_https: bool,
     ) -> Result<Vec<u8>> {
         let mut last_err = String::from("no mirrors available");
+        let mut last_mismatch: Option<(String, String)> = None;
+
         for raw_url in &info.manifest_urls {
             let url = if disable_https {
                 raw_url.replacen("https://", "http://", 1)
@@ -503,14 +556,29 @@ impl EpicClient {
             debug!(%url, "Downloading manifest from CDN");
             match self.unauth_http.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    let bytes = resp.bytes().await?.to_vec();
+                    let bytes = match read_bytes_bounded(resp, MAX_MANIFEST_DOWNLOAD_BYTES).await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            last_err = e.to_string();
+                            warn!(error = %e, "CDN manifest body read failed; trying next mirror");
+                            continue;
+                        }
+                    };
                     if !info.expected_sha1.is_empty() {
                         let actual = sha1_hex(&bytes);
                         if !actual.eq_ignore_ascii_case(&info.expected_sha1) {
-                            return Err(ApiError::ManifestHashMismatch {
-                                expected: info.expected_sha1.clone(),
-                                actual,
-                            });
+                            warn!(
+                                %url,
+                                expected = %info.expected_sha1,
+                                %actual,
+                                "Manifest SHA-1 mismatch from CDN mirror; trying next mirror"
+                            );
+                            last_err = format!(
+                                "SHA-1 mismatch from {url} (expected {}, got {actual})",
+                                info.expected_sha1
+                            );
+                            last_mismatch = Some((info.expected_sha1.clone(), actual));
+                            continue;
                         }
                     }
                     return Ok(bytes);
@@ -524,6 +592,9 @@ impl EpicClient {
                     warn!(error = %e, "CDN manifest download failed; trying next mirror");
                 }
             }
+        }
+        if let Some((expected, actual)) = last_mismatch {
+            return Err(ApiError::ManifestHashMismatch { expected, actual });
         }
         Err(ApiError::AllMirrorsFailed {
             last_error: last_err,
@@ -542,16 +613,21 @@ impl EpicClient {
         if old_build_id.is_empty() || new_build_id.is_empty() || old_build_id == new_build_id {
             return Ok(None);
         }
+        let delta_file = format!("{old_build_id}.delta");
         for raw_base in base_urls {
             let base = if disable_https {
                 raw_base.replacen("https://", "http://", 1)
             } else {
                 raw_base.clone()
             };
-            let url = format!("{base}/Deltas/{new_build_id}/{old_build_id}.delta");
-            match self.unauth_http.get(&url).send().await {
+            let Ok(url) = build_url(&base, &["Deltas", new_build_id, &delta_file]) else {
+                continue;
+            };
+            match self.unauth_http.get(url).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    return Ok(Some(resp.bytes().await?.to_vec()));
+                    return Ok(Some(
+                        read_bytes_bounded(resp, MAX_MANIFEST_DOWNLOAD_BYTES).await?,
+                    ));
                 }
                 Ok(resp) if resp.status().as_u16() == 404 => return Ok(None),
                 Ok(_) | Err(_) => continue,
@@ -568,21 +644,16 @@ impl EpicClient {
     ) -> Result<CloudSavesResponse> {
         let token = self.bearer()?;
         let user_id = self.account_id()?;
-        let suffix = match app_name {
-            Some(app) if !app.is_empty() => {
-                if manifests_only {
-                    format!("{app}/manifests/")
-                } else {
-                    format!("{app}/")
-                }
+        let mut segments = vec!["api", "v1", "access", "egstore", "savesync", user_id];
+        if let Some(app) = app_name.filter(|s| !s.is_empty()) {
+            segments.push(app);
+            if manifests_only {
+                segments.push("manifests");
             }
-            _ => String::new(),
-        };
-        let url = format!(
-            "{}/api/v1/access/egstore/savesync/{}/{}",
-            self.endpoints.datastorage_base, user_id, suffix
-        );
-        let resp = self.http.get(&url).bearer_auth(token).send().await?;
+        }
+        segments.push("");
+        let url = build_url(&self.endpoints.datastorage_base, &segments)?;
+        let resp = self.http.get(url).bearer_auth(token).send().await?;
         check_json(resp).await
     }
 
@@ -603,7 +674,14 @@ impl EpicClient {
             }
             let last_modified = chrono::DateTime::parse_from_rfc3339(&entry.last_modified)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now());
+                .unwrap_or_else(|_| {
+                    warn!(
+                        path = %remote_path,
+                        raw = %entry.last_modified,
+                        "Failed to parse cloud save lastModified timestamp; falling back to UNIX epoch"
+                    );
+                    chrono::DateTime::UNIX_EPOCH
+                });
             let app_name = parts[2].to_string();
             let manifest_name = parts[4].to_string();
             out.push(CloudSaveManifestRef {
@@ -626,13 +704,15 @@ impl EpicClient {
     ) -> Result<CloudSavesResponse> {
         let token = self.bearer()?;
         let user_id = self.account_id()?;
-        let url = format!(
-            "{}/api/v1/access/egstore/savesync/{}/{}/",
-            self.endpoints.datastorage_base, user_id, app_name
-        );
+        let url = build_url(
+            &self.endpoints.datastorage_base,
+            &[
+                "api", "v1", "access", "egstore", "savesync", user_id, app_name, "",
+            ],
+        )?;
         let resp = self
             .http
-            .post(&url)
+            .post(url)
             .bearer_auth(token)
             .json(&serde_json::json!({ "files": filenames }))
             .send()
@@ -645,13 +725,13 @@ impl EpicClient {
         let resp = self.unauth_http.get(url).send().await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_text_bounded(resp, 64 * 1024).await.unwrap_or_default();
             return Err(ApiError::HttpStatus {
                 status: status.as_u16(),
-                body,
+                body: truncate_error_body(&body),
             });
         }
-        Ok(resp.bytes().await?.to_vec())
+        read_bytes_bounded(resp, MAX_PRESIGNED_BYTES).await
     }
 
     /// Uploads raw bytes to an unauthenticated pre-signed PUT URL (cloud saves).
@@ -659,10 +739,10 @@ impl EpicClient {
         let resp = self.unauth_http.put(url).body(data).send().await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_text_bounded(resp, 64 * 1024).await.unwrap_or_default();
             return Err(ApiError::HttpStatus {
                 status: status.as_u16(),
-                body,
+                body: truncate_error_body(&body),
             });
         }
         Ok(())
@@ -670,17 +750,26 @@ impl EpicClient {
 
     pub async fn delete_cloud_save_file(&self, remote_path: &str) -> Result<()> {
         let token = self.bearer()?;
-        let url = format!(
-            "{}/api/v1/data/egstore/{}",
-            self.endpoints.datastorage_base, remote_path
-        );
-        let resp = self.http.delete(&url).bearer_auth(token).send().await?;
+        let mut segments = vec!["api", "v1", "data", "egstore"];
+        for seg in remote_path.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(ApiError::InvalidUrl(format!(
+                    "parent traversal rejected in remote path: {remote_path}"
+                )));
+            }
+            segments.push(seg);
+        }
+        let url = build_url(&self.endpoints.datastorage_base, &segments)?;
+        let resp = self.http.delete(url).bearer_auth(token).send().await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_text_bounded(resp, 64 * 1024).await.unwrap_or_default();
             return Err(ApiError::HttpStatus {
                 status: status.as_u16(),
-                body,
+                body: truncate_error_body(&body),
             });
         }
         Ok(())
@@ -699,21 +788,68 @@ struct EpicErrorBody {
     continuation_url: Option<String>,
 }
 
+fn build_url(base: &str, segments: &[&str]) -> Result<Url> {
+    let mut url = Url::parse(base).map_err(|e| ApiError::InvalidUrl(format!("{base}: {e}")))?;
+    {
+        let mut path_segments = url
+            .path_segments_mut()
+            .map_err(|_| ApiError::InvalidUrl(format!("base URL cannot be a base: {base}")))?;
+        path_segments.pop_if_empty();
+        for seg in segments {
+            path_segments.push(seg);
+        }
+    }
+    Ok(url)
+}
+
+async fn read_bytes_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(ApiError::ResponseTooLarge { limit: max_bytes });
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ApiError::ResponseTooLarge { limit: max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_text_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<String> {
+    let bytes = read_bytes_bounded(resp, max_bytes).await?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+fn truncate_error_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= MAX_ERROR_BODY_CHARS {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(MAX_ERROR_BODY_CHARS).collect();
+    format!("{prefix}… (truncated)")
+}
+
 async fn check_json<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -> Result<T> {
     let status = resp.status();
-    let text = resp.text().await?;
+    let text = read_text_bounded(resp, MAX_API_JSON_BYTES).await?;
     if !status.is_success() {
         return Err(ApiError::HttpStatus {
             status: status.as_u16(),
-            body: text,
+            body: truncate_error_body(&text),
         });
     }
     Ok(serde_json::from_str(&text)?)
 }
 
 fn sha1_hex(data: &[u8]) -> String {
-    // Minimal inline SHA-1 via reqwest-independent crate? Wait: add sha1 or use era-manifest!
-    // Let's keep sha1 clean by adding sha1 to era-api dependencies.
     use sha1::{Digest, Sha1};
     hex::encode(Sha1::digest(data))
 }

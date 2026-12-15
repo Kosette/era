@@ -177,7 +177,9 @@ impl AppContext {
         if self.auto_yes {
             return Ok(true);
         }
+        use std::io::Write;
         eprint!("{prompt} [y/N]: ");
+        let _ = std::io::stderr().flush();
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))

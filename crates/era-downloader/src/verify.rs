@@ -128,10 +128,29 @@ fn verify_single_file(
 
     let full = install_dir.join(&rel);
     if fm.is_symlink() {
-        let status = if full.symlink_metadata().is_ok() {
-            FileVerifyStatus::Ok
-        } else {
-            FileVerifyStatus::Missing
+        let status = match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                #[cfg(unix)]
+                {
+                    let expected = std::path::PathBuf::from(fm.symlink_target.replace('\\', "/"));
+                    match std::fs::read_link(&full) {
+                        Ok(actual) if actual == expected => FileVerifyStatus::Ok,
+                        Ok(actual) => FileVerifyStatus::IoError(format!(
+                            "symlink target mismatch: expected '{}', got '{}'",
+                            expected.display(),
+                            actual.display()
+                        )),
+                        Err(e) => FileVerifyStatus::IoError(e.to_string()),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    FileVerifyStatus::Ok
+                }
+            }
+            Ok(_) => FileVerifyStatus::IoError("expected symlink, found regular entry".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileVerifyStatus::Missing,
+            Err(e) => FileVerifyStatus::IoError(e.to_string()),
         };
         return FileVerifyEntry {
             filename: fm.filename.clone(),

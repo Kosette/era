@@ -10,6 +10,7 @@ use std::path::Path;
 use era_api::AuthSession;
 use fs2::FileExt;
 use tempfile::Builder;
+use zeroize::Zeroizing;
 
 use crate::error::Result;
 use crate::paths::EraPaths;
@@ -42,7 +43,7 @@ impl<'a> AuthStore<'a> {
         let res = if !self.paths.auth_file.exists() {
             Ok(None)
         } else {
-            let bytes = fs::read(&self.paths.auth_file)?;
+            let bytes = Zeroizing::new(fs::read(&self.paths.auth_file)?);
             let session: AuthSession = serde_json::from_slice(&bytes)?;
             Ok(Some(session))
         };
@@ -74,7 +75,7 @@ impl<'a> AuthStore<'a> {
 fn write_secret_json_atomic<T: serde::Serialize>(target: &Path, value: &T) -> Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let serialized = serde_json::to_vec_pretty(value)?;
+    let serialized = Zeroizing::new(serde_json::to_vec_pretty(value)?);
 
     let mut tmp = Builder::new()
         .prefix(".auth.")

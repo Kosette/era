@@ -32,6 +32,12 @@ pub enum ApiError {
 
     #[error("downloaded manifest SHA-1 mismatch: expected {expected}, got {actual}")]
     ManifestHashMismatch { expected: String, actual: String },
+
+    #[error("invalid API URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("HTTP response exceeded safety size limit ({limit} bytes)")]
+    ResponseTooLarge { limit: usize },
 }
 
 pub type Result<T> = std::result::Result<T, ApiError>;

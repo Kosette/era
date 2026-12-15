@@ -463,3 +463,98 @@ async fn cli_cleanup_preserves_active_and_removes_stale_files() {
         .unwrap();
     assert!(ver.status.success());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_dry_run_is_non_mutating_and_verify_json_sets_exit_and_db() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("era_data");
+    let games_dir = tmp.path().join("games");
+
+    let (manifest_bytes, blobs) = make_manifest_and_blobs(
+        "AuditApp",
+        "1.0.0",
+        "game.bin",
+        &[("game.bin", b"audit_payload_12345".to_vec(), false)],
+    );
+    let manifest_file = tmp.path().join("audit.manifest");
+    std::fs::write(&manifest_file, &manifest_bytes).unwrap();
+    let cdn_url = start_blob_server(blobs).await;
+
+    // 1. --dry-run --json must emit structured JSON and NOT write any manifest to manifests/
+    let dry = Command::new(era_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "install",
+            "AuditApp",
+            "--manifest",
+            manifest_file.to_str().unwrap(),
+            "--base-url",
+            &cdn_url,
+            "--base-path",
+            games_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["app_name"], "AuditApp");
+    assert_eq!(dry_json["files_added"], 1);
+    let manifest_entries: Vec<_> = std::fs::read_dir(data_dir.join("manifests"))
+        .unwrap()
+        .collect();
+    assert!(
+        manifest_entries.is_empty(),
+        "dry-run must not leave manifest files behind"
+    );
+
+    // 2. Real install
+    let inst = Command::new(era_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "-y",
+            "install",
+            "AuditApp",
+            "--manifest",
+            manifest_file.to_str().unwrap(),
+            "--base-url",
+            &cdn_url,
+            "--base-path",
+            games_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(inst.status.success());
+
+    // 3. Corrupt file and run `era --json verify AuditApp`: must return non-zero AND mark needs_verification=true
+    std::fs::write(games_dir.join("AuditApp/game.bin"), b"corrupted!!").unwrap();
+    let ver_fail = Command::new(era_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "verify",
+            "AuditApp",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !ver_fail.status.success(),
+        "verify --json must exit non-zero on corruption"
+    );
+    let ver_json: serde_json::Value = serde_json::from_slice(&ver_fail.stdout).unwrap();
+    assert_eq!(ver_json["valid"], false);
+    assert_eq!(ver_json["corrupted_files"].as_array().unwrap().len(), 1);
+
+    let db = era_store::StateDb::open(&data_dir.join("state.db")).unwrap();
+    let ig = db.get_installed_game("AuditApp").unwrap().unwrap();
+    assert!(ig.needs_verification);
+}

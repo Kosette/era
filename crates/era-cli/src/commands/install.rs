@@ -137,9 +137,15 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
             .context("Cannot repair a game that is not installed")?;
         let raw = load_manifest_blob(&ctx.paths, &ig.manifest_file)?
             .context("Stored manifest missing; use `--repair-and-update` to re-fetch from CDN")?;
-        let urls = if !ig.base_urls.is_empty() {
-            ig.base_urls.clone()
-        } else if let (Some(client), Some(lg)) = (&client_opt, &lib_game) {
+        let parsed_probe = Manifest::parse(&raw)?;
+        let needs_secrets = parsed_probe.version >= 22
+            || parsed_probe.is_encrypted()
+            || parsed_probe.chunks.iter().any(|c| c.secret_guid.is_some());
+        let mut urls = ig.base_urls.clone();
+        let mut repair_secrets = HashMap::new();
+        if (urls.is_empty() || needs_secrets)
+            && let (Some(client), Some(lg)) = (&client_opt, &lib_game)
+        {
             let info = client
                 .get_manifest_download_info(
                     &lg.namespace,
@@ -149,17 +155,20 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
                     "Live",
                 )
                 .await?;
-            info.base_urls
-        } else {
-            Vec::new()
-        };
-        (raw, urls, HashMap::new())
+            if urls.is_empty() {
+                urls = info.base_urls;
+            }
+            repair_secrets = info.secrets;
+        }
+        (raw, urls, repair_secrets)
     } else if let Some(uri) = &args.manifest {
         let raw = load_uri_bytes(uri, ctx.api_timeout).await?;
         let urls = if let Some(bu) = &args.base_url {
             vec![bu.clone()]
         } else if uri.starts_with("http://") || uri.starts_with("https://") {
-            uri.rsplit_once('/')
+            let clean_uri = uri.split('?').next().unwrap_or(uri);
+            clean_uri
+                .rsplit_once('/')
                 .map(|(b, _)| vec![b.to_string()])
                 .unwrap_or_default()
         } else {
@@ -199,18 +208,18 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
 
     let mut new_manifest = Manifest::parse(&new_manifest_bytes)?;
     new_manifest.decrypt(&secrets)?;
-
-    // Save decrypted/canonical manifest blob atomically for future delta updates & verify.
+    // Keep canonical decrypted manifest bytes to persist only after dry-run & user confirmation.
+    let canonical_manifest_bytes = new_manifest.to_bytes(true)?;
     let manifest_key = sanitize_filename_component(&format!(
         "{}_{}_{}",
         app_name, platform, new_manifest.meta.build_version
     ));
-    let manifest_path =
-        save_manifest_blob(&ctx.paths, &manifest_key, &new_manifest.to_bytes(true)?)?;
-    let manifest_file = manifest_path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+
+    if repair && secrets.is_empty() && new_manifest.chunks.iter().any(|c| c.secret_guid.is_some()) {
+        warn!(
+            "Encrypted chunks detected during repair without refreshed secrets; ensure you are authenticated"
+        );
+    }
 
     // Optionally apply Epic delta manifest when updating.
     if !repair
@@ -303,6 +312,32 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
         .or_else(|| installed.as_ref().map(|g| g.title.clone()))
         .unwrap_or_else(|| app_name.clone());
 
+    if args.dry_run && ctx.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dry_run": true,
+                "app_name": app_name,
+                "title": title,
+                "platform": platform,
+                "version": new_manifest.meta.build_version,
+                "install_path": install_dir,
+                "total_install_size": plan.summary.total_install_size,
+                "download_size_compressed": plan.summary.download_size_compressed,
+                "download_size_uncompressed": plan.summary.download_size_uncompressed,
+                "reuse_size": plan.summary.reuse_size,
+                "disk_space_required": plan.summary.disk_space_required,
+                "files_added": plan.summary.files_added,
+                "files_changed": plan.summary.files_changed,
+                "files_unchanged": plan.summary.files_unchanged,
+                "files_removed": plan.summary.files_removed,
+                "chunks_to_download": plan.summary.chunks_to_download,
+                "chunks_resumed": plan.summary.chunks_resumed,
+            }))?
+        );
+        return Ok(());
+    }
+
     println!("Game:              {title} ({app_name})");
     println!("Version:           {}", new_manifest.meta.build_version);
     println!("Install directory: {}", install_dir.display());
@@ -349,6 +384,13 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
         println!("Aborted.");
         return Ok(());
     }
+
+    // Persist canonical manifest blob only after dry-run and user confirmation.
+    let manifest_path = save_manifest_blob(&ctx.paths, &manifest_key, &canonical_manifest_bytes)?;
+    let manifest_file = manifest_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
 
     let total_dl_bytes = plan.summary.download_size_compressed;
     let total_chunks = plan.summary.chunks_to_download;
@@ -400,49 +442,62 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
         }
     });
 
-    // Live indicatif progress bar
-    let pb = ProgressBar::new(total_dl_bytes.max(1));
-    pb.set_style(
-        ProgressStyle::with_template(
-            "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}",
-        )
-        .unwrap()
-        .progress_chars("#>-"),
-    );
-    let pb_clone = pb.clone();
-    let stats_clone = Arc::clone(&stats);
-    let ui_handle = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(200));
-        loop {
-            tick.tick().await;
-            let s = stats_clone.snapshot();
-            pb_clone.set_position(s.bytes_downloaded.min(total_dl_bytes.max(1)));
-            pb_clone.set_message(format!(
-                "chunks {}/{} | wrote {}",
-                s.chunks_completed,
-                total_chunks,
-                format_bytes(s.bytes_written)
-            ));
-        }
-    });
+    // Live indicatif progress bar (only when there are bytes to download).
+    let (pb_opt, ui_handle) = if total_dl_bytes > 0 {
+        let pb = ProgressBar::new(total_dl_bytes);
+        pb.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}",
+            )
+            .unwrap()
+            .progress_chars("#>-"),
+        );
+        let pb_clone = pb.clone();
+        let stats_clone = Arc::clone(&stats);
+        let handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            loop {
+                tick.tick().await;
+                let s = stats_clone.snapshot();
+                pb_clone.set_position(s.bytes_downloaded.min(total_dl_bytes));
+                pb_clone.set_message(format!(
+                    "chunks {}/{} | wrote {}",
+                    s.chunks_completed,
+                    total_chunks,
+                    format_bytes(s.bytes_written)
+                ));
+            }
+        });
+        (Some(pb), Some(handle))
+    } else {
+        (None, None)
+    };
 
     let dl_result =
         execute_install_plan(plan, dl_cfg, Arc::clone(&stats), Some(resume_tx), cancel_rx).await;
 
-    ui_handle.abort();
+    if let Some(handle) = ui_handle {
+        handle.abort();
+    }
     ctrlc_handle.abort();
     let _ = resume_flusher.await;
 
     match dl_result {
         Ok(()) => {
-            pb.finish_with_message("done");
+            if let Some(pb) = pb_opt {
+                pb.finish_with_message("done");
+            }
         }
         Err(DownloaderError::Cancelled) => {
-            pb.abandon_with_message("cancelled (progress saved)");
+            if let Some(pb) = pb_opt {
+                pb.abandon_with_message("cancelled (progress saved)");
+            }
             bail!("Download interrupted. Re-run the same command to resume from completed chunks.");
         }
         Err(e) => {
-            pb.abandon_with_message("failed");
+            if let Some(pb) = pb_opt {
+                pb.abandon_with_message("failed");
+            }
             return Err(e.into());
         }
     }
@@ -484,6 +539,8 @@ pub fn cmd_verify(ctx: &mut AppContext, args: VerifyArgs) -> Result<()> {
     let manifest = Manifest::parse(&raw)?;
 
     let report = run_verify_with_progress(&ig.install_path, &manifest)?;
+    ctx.db
+        .set_needs_verification(&app_name, !report.is_valid())?;
 
     if ctx.json_output {
         println!(
@@ -498,6 +555,14 @@ pub fn cmd_verify(ctx: &mut AppContext, args: VerifyArgs) -> Result<()> {
                 "bytes_verified": report.bytes_verified,
             }))?
         );
+        if !report.is_valid() {
+            bail!(
+                "Verification failed for '{}': {} missing, {} corrupted.",
+                app_name,
+                report.missing_files.len(),
+                report.corrupted_files.len()
+            );
+        }
     } else if report.is_valid() {
         println!(
             "Verification passed: {}/{} files OK ({}).",
@@ -505,7 +570,6 @@ pub fn cmd_verify(ctx: &mut AppContext, args: VerifyArgs) -> Result<()> {
             report.total_files,
             format_bytes(report.bytes_verified)
         );
-        ctx.db.set_needs_verification(&app_name, false)?;
     } else {
         println!(
             "Verification FAILED: {} ok, {} missing, {} corrupted.",
@@ -519,7 +583,6 @@ pub fn cmd_verify(ctx: &mut AppContext, args: VerifyArgs) -> Result<()> {
         for f in &report.corrupted_files {
             println!("  [CORRUPTED] {f}");
         }
-        ctx.db.set_needs_verification(&app_name, true)?;
         bail!(
             "Run `era repair {}` to restore missing/corrupted files.",
             app_name
@@ -627,7 +690,15 @@ pub fn cmd_move(ctx: &mut AppContext, args: MoveArgs) -> Result<()> {
         .install_path
         .file_name()
         .context("Invalid existing install path")?;
-    let dst = args.new_base_path.join(folder_name);
+    let base_dir = if args.new_base_path.exists() {
+        std::fs::canonicalize(&args.new_base_path)?
+    } else if !args.skip_move {
+        std::fs::create_dir_all(&args.new_base_path)?;
+        std::fs::canonicalize(&args.new_base_path)?
+    } else {
+        args.new_base_path.clone()
+    };
+    let dst = base_dir.join(folder_name);
 
     if !args.skip_move {
         if !ig.install_path.exists() {
@@ -635,6 +706,13 @@ pub fn cmd_move(ctx: &mut AppContext, args: MoveArgs) -> Result<()> {
                 "Source path '{}' does not exist.",
                 ig.install_path.display()
             );
+        }
+        let canon_src = std::fs::canonicalize(&ig.install_path)?;
+        if dst == canon_src {
+            bail!("Game is already located at '{}'.", dst.display());
+        }
+        if dst.starts_with(&canon_src) {
+            bail!("Cannot move '{}' into a subdirectory of itself.", ig.title);
         }
         if dst.exists() {
             bail!("Destination '{}' already exists.", dst.display());
@@ -645,7 +723,7 @@ pub fn cmd_move(ctx: &mut AppContext, args: MoveArgs) -> Result<()> {
             ig.install_path.display(),
             dst.display()
         );
-        move_directory(&ig.install_path, &dst)?;
+        move_directory(&canon_src, &dst)?;
     }
 
     ctx.db.update_install_path(&app_name, &dst)?;
@@ -732,12 +810,39 @@ fn run_verify_with_progress(
     Ok(report)
 }
 
+const MAX_MANIFEST_URI_BYTES: usize = 256 * 1024 * 1024;
+
 async fn load_uri_bytes(uri: &str, timeout: Duration) -> Result<Vec<u8>> {
     if uri.starts_with("http://") || uri.starts_with("https://") {
         let client = reqwest::Client::builder().timeout(timeout).build()?;
-        let resp = client.get(uri).send().await?.error_for_status()?;
-        Ok(resp.bytes().await?.to_vec())
+        let mut resp = client.get(uri).send().await?.error_for_status()?;
+        if let Some(len) = resp.content_length()
+            && len > MAX_MANIFEST_URI_BYTES as u64
+        {
+            bail!(
+                "Manifest at '{uri}' exceeds safety size limit ({} bytes)",
+                MAX_MANIFEST_URI_BYTES
+            );
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > MAX_MANIFEST_URI_BYTES {
+                bail!(
+                    "Manifest at '{uri}' exceeds safety size limit ({} bytes)",
+                    MAX_MANIFEST_URI_BYTES
+                );
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
     } else {
+        let meta = std::fs::metadata(uri)?;
+        if meta.len() > MAX_MANIFEST_URI_BYTES as u64 {
+            bail!(
+                "Manifest file '{uri}' exceeds safety size limit ({} bytes)",
+                MAX_MANIFEST_URI_BYTES
+            );
+        }
         Ok(std::fs::read(uri)?)
     }
 }

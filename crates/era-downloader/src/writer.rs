@@ -155,7 +155,7 @@ impl ScatterWriter {
     fn get_or_open(&self, file_id: usize) -> Result<Arc<File>> {
         // Fast path: check LRU cache.
         {
-            let mut cache = self.fd_cache.lock().unwrap();
+            let mut cache = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(f) = cache.get(&file_id) {
                 return Ok(Arc::clone(f));
             }
@@ -166,7 +166,7 @@ impl ScatterWriter {
 
         // One-time file initialization (mkdir + create + set_len).
         if !slot.initialized.load(Ordering::Acquire) {
-            let _guard = slot.init_lock.lock().unwrap();
+            let _guard = slot.init_lock.lock().unwrap_or_else(|e| e.into_inner());
             if !slot.initialized.load(Ordering::Relaxed) {
                 if let Some(parent) = write_path.parent() {
                     fs::create_dir_all(parent)?;
@@ -187,7 +187,7 @@ impl ScatterWriter {
                 }
                 slot.initialized.store(true, Ordering::Release);
                 let arc = Arc::new(f);
-                let mut cache = self.fd_cache.lock().unwrap();
+                let mut cache = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
                 cache.put(file_id, Arc::clone(&arc));
                 return Ok(arc);
             }
@@ -195,7 +195,7 @@ impl ScatterWriter {
 
         let f = OpenOptions::new().read(true).write(true).open(write_path)?;
         let arc = Arc::new(f);
-        let mut cache = self.fd_cache.lock().unwrap();
+        let mut cache = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.put(file_id, Arc::clone(&arc));
         Ok(arc)
     }
@@ -203,7 +203,7 @@ impl ScatterWriter {
     fn finalize_file(&self, file_id: usize) -> Result<()> {
         // Evict open handle from LRU cache before chmod/rename (crucial on Windows & clean on Unix).
         {
-            let mut cache = self.fd_cache.lock().unwrap();
+            let mut cache = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
             let _ = cache.pop(&file_id);
         }
 
@@ -211,11 +211,7 @@ impl ScatterWriter {
 
         if plan.use_staging && plan.staging_path.exists() {
             clear_readonly(&plan.target_path);
-            #[cfg(windows)]
-            if plan.target_path.exists() {
-                let _ = fs::remove_file(&plan.target_path);
-            }
-            fs::rename(&plan.staging_path, &plan.target_path)?;
+            rename_replace(&plan.staging_path, &plan.target_path)?;
         }
 
         #[cfg(unix)]
@@ -229,6 +225,40 @@ impl ScatterWriter {
 
         self.files_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+fn rename_replace(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        // Retry briefly in case antivirus or indexing briefly holds a handle on `.era.tmp` or target.
+        let mut last_err = None;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50 * attempt as u64));
+            }
+            if dst.exists() {
+                clear_readonly(dst);
+                if let Err(e) = fs::remove_file(dst)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    last_err = Some(e);
+                    continue;
+                }
+            }
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| std::io::Error::other("rename failed"))
+            .into())
     }
 }
 
@@ -260,8 +290,14 @@ pub fn apply_metadata_file_ops(
         std::os::unix::fs::symlink(target.as_ref(), link)?;
         #[cfg(windows)]
         {
-            let _ = target;
-            File::create(link)?;
+            if let Err(e) = std::os::windows::fs::symlink_file(target.as_ref(), link) {
+                tracing::warn!(
+                    link = %link.display(),
+                    target = %target.as_ref().display(),
+                    error = %e,
+                    "Failed to create symlink on Windows (enable Developer Mode or run elevated)"
+                );
+            }
         }
     }
 

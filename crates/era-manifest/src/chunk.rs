@@ -139,12 +139,13 @@ impl Chunk {
             encryption_tag = Some(read_fixed::<16>(raw, &mut pos, "chunk encryption_tag")?);
         }
 
-        if pos != header_size as usize {
+        if (header_size as usize) < pos || (header_size as usize) > raw.len() {
             return Err(ManifestError::HeaderSizeMismatch {
                 declared: header_size as usize,
                 read: pos,
             });
         }
+        pos = header_size as usize;
 
         let header = ChunkHeader {
             header_version,

@@ -275,6 +275,15 @@ impl Manifest {
             }
             &body_owned
         } else {
+            if header_sha != [0u8; 20] {
+                let actual_sha: [u8; 20] = Sha1::digest(body_raw).into();
+                if actual_sha != header_sha {
+                    return Err(ManifestError::Sha1Mismatch {
+                        expected: hex::encode(header_sha),
+                        actual: hex::encode(actual_sha),
+                    });
+                }
+            }
             body_raw
         };
 
@@ -533,11 +542,7 @@ fn read_meta(buf: &[u8], pos: &mut usize) -> Result<ManifestMeta> {
     let launch_command = read_fstring(buf, pos)?;
 
     let prereq_count = read_u32_le(buf, pos, "meta prereq_count")? as usize;
-    if prereq_count > MAX_SAFE_ELEMENT_COUNT {
-        return Err(ManifestError::BoundsError {
-            context: "meta prereq_count",
-        });
-    }
+    validate_count(prereq_count, end - *pos, 4, "meta prereq_count")?;
     let mut prereq_ids = Vec::with_capacity(prereq_count);
     for _ in 0..prereq_count {
         prereq_ids.push(read_fstring(buf, pos)?);
@@ -579,6 +584,24 @@ fn read_meta(buf: &[u8], pos: &mut usize) -> Result<ManifestMeta> {
         uninstall_action_path,
         uninstall_action_args,
     })
+}
+
+fn validate_count(
+    count: usize,
+    remaining_bytes: usize,
+    min_item_bytes: usize,
+    context: &'static str,
+) -> Result<()> {
+    if count > MAX_SAFE_ELEMENT_COUNT {
+        return Err(ManifestError::BoundsError { context });
+    }
+    let min_required = count
+        .checked_mul(min_item_bytes)
+        .ok_or(ManifestError::BoundsError { context })?;
+    if min_required > remaining_bytes {
+        return Err(ManifestError::TruncatedData { context });
+    }
+    Ok(())
 }
 
 fn write_meta(meta: &ManifestMeta, target_version: u32, out: &mut Vec<u8>) {
@@ -624,11 +647,7 @@ fn read_cdl(buf: &[u8], pos: &mut usize, feature_level: u32) -> Result<(u8, Vec<
 
     let version = read_u8(buf, pos, "cdl version")?;
     let count = read_u32_le(buf, pos, "cdl count")? as usize;
-    if count > MAX_SAFE_ELEMENT_COUNT {
-        return Err(ManifestError::BoundsError {
-            context: "cdl count",
-        });
-    }
+    validate_count(count, end - *pos, 57, "cdl count")?;
 
     let mut chunks = Vec::with_capacity(count);
     for _ in 0..count {
@@ -734,11 +753,7 @@ fn read_fml(buf: &[u8], pos: &mut usize) -> Result<(u8, Vec<FileManifest>)> {
 
     let version = read_u8(buf, pos, "fml version")?;
     let count = read_u32_le(buf, pos, "fml count")? as usize;
-    if count > MAX_SAFE_ELEMENT_COUNT {
-        return Err(ManifestError::BoundsError {
-            context: "fml count",
-        });
-    }
+    validate_count(count, end - *pos, 37, "fml count")?;
 
     let mut files: Vec<FileManifest> = (0..count).map(|_| FileManifest::default()).collect();
 
@@ -756,11 +771,12 @@ fn read_fml(buf: &[u8], pos: &mut usize) -> Result<(u8, Vec<FileManifest>)> {
     }
     for f in &mut files {
         let tag_count = read_u32_le(buf, pos, "fml install_tags count")? as usize;
-        if tag_count > MAX_SAFE_ELEMENT_COUNT {
-            return Err(ManifestError::BoundsError {
-                context: "fml install_tags count",
-            });
-        }
+        validate_count(
+            tag_count,
+            end.saturating_sub(*pos),
+            4,
+            "fml install_tags count",
+        )?;
         f.install_tags.reserve(tag_count);
         for _ in 0..tag_count {
             f.install_tags.push(read_fstring(buf, pos)?);
@@ -768,11 +784,12 @@ fn read_fml(buf: &[u8], pos: &mut usize) -> Result<(u8, Vec<FileManifest>)> {
     }
     for f in &mut files {
         let part_count = read_u32_le(buf, pos, "fml chunk_parts count")? as usize;
-        if part_count > MAX_SAFE_ELEMENT_COUNT {
-            return Err(ManifestError::BoundsError {
-                context: "fml chunk_parts count",
-            });
-        }
+        validate_count(
+            part_count,
+            end.saturating_sub(*pos),
+            28,
+            "fml chunk_parts count",
+        )?;
         f.chunk_parts.reserve(part_count);
         let mut file_offset = 0u64;
         for _ in 0..part_count {
@@ -899,11 +916,7 @@ fn read_custom_fields(buf: &[u8], pos: &mut usize) -> Result<BTreeMap<String, St
 
     let _version = read_u8(buf, pos, "custom_fields version")?;
     let count = read_u32_le(buf, pos, "custom_fields count")? as usize;
-    if count > MAX_SAFE_ELEMENT_COUNT {
-        return Err(ManifestError::BoundsError {
-            context: "custom_fields count",
-        });
-    }
+    validate_count(count, end - *pos, 8, "custom_fields count")?;
 
     let mut keys = Vec::with_capacity(count);
     for _ in 0..count {

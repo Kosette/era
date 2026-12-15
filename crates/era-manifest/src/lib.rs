@@ -266,4 +266,41 @@ mod tests {
         assert_eq!(m.files[0].file_size, 1024);
         assert!(m.files[0].is_executable());
     }
+
+    #[test]
+    fn uncompressed_manifest_verifies_header_sha1() {
+        let mut m = Manifest::default();
+        m.meta.app_name = "PlainApp".into();
+        m.meta.build_version = "1.0".into();
+        let mut encoded = m.to_bytes(false).unwrap();
+        assert!(Manifest::parse(&encoded).is_ok());
+
+        // Flip a byte in the uncompressed body -> must fail SHA-1 check!
+        let last = encoded.len() - 1;
+        encoded[last] ^= 0x01;
+        let err = Manifest::parse(&encoded).unwrap_err();
+        assert!(matches!(err, ManifestError::Sha1Mismatch { .. }));
+    }
+
+    #[test]
+    fn truncated_count_bomb_rejected_without_oom() {
+        let mut m = Manifest::default();
+        m.meta.app_name = "Bomb".into();
+        let mut encoded = m.to_bytes(false).unwrap();
+        // Build a raw uncompressed manifest with a tiny CDL section claiming 900,000 chunks
+        let header_size = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
+        let mut body = encoded[header_size..].to_vec();
+        // Zero header_sha so SHA check doesn't mask parser guard
+        encoded[16..36].fill(0);
+        // Locate CDL section right after meta section
+        let meta_size = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+        // Overwrite CDL count (meta_size + 4 size + 1 version) with 900_000
+        let count_off = meta_size + 5;
+        body[count_off..count_off + 4].copy_from_slice(&900_000u32.to_le_bytes());
+        encoded.truncate(header_size);
+        encoded.extend_from_slice(&body);
+
+        let err = Manifest::parse(&encoded).unwrap_err();
+        assert!(matches!(err, ManifestError::TruncatedData { .. }));
+    }
 }

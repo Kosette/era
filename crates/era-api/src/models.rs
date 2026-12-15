@@ -72,7 +72,7 @@ impl AuthSession {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExchangeCodeResponse {
-    pub code: String,
+    pub code: SecretString,
     #[serde(rename = "expiresInSeconds", default)]
     pub expires_in_seconds: u64,
 }

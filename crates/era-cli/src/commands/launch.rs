@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use era_manifest::validate_relative_path;
+use era_manifest::{sanitize_filename_component, validate_relative_path};
 use serde::Serialize;
 use tempfile::Builder;
 use tracing::{info, warn};
@@ -46,6 +46,7 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
     let defaults = &ctx.config.launch_defaults;
 
     let offline = args.offline || game_cfg.offline.unwrap_or(defaults.offline);
+    let preview_only = args.dry_run || ctx.json_output;
 
     // Resolve and strictly validate relative executable path against install directory.
     let raw_exe = args
@@ -108,18 +109,15 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
         }
     }
 
-    // Build game & Epic auth arguments.
+    // Build game arguments using Windows-safe splitting so backslashes in manifest paths are preserved.
     let mut game_args = Vec::new();
-    if !ig.launch_params.trim().is_empty()
-        && let Some(parts) = shlex::split(&ig.launch_params)
-    {
-        game_args.extend(parts);
+    if !ig.launch_params.trim().is_empty() {
+        game_args.extend(split_game_args(&ig.launch_params));
     }
     if let Some(extra) = lib_game.as_ref().and_then(|g| g.additional_cmd.as_deref())
         && !extra.trim().is_empty()
-        && let Some(parts) = shlex::split(extra)
     {
-        game_args.extend(parts);
+        game_args.extend(split_game_args(extra));
     }
 
     let (exchange_code, account_id, display_name, ovt_path) = if offline {
@@ -137,6 +135,24 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
             .or_else(|| saved.map(|s| s.display_name))
             .unwrap_or_else(|| "Player".into());
         (String::new(), acc, name, None)
+    } else if preview_only {
+        // Avoid requesting live one-time credentials or writing .ovt files during dry-run/JSON preview.
+        let saved = ctx.auth_store().load()?;
+        let acc = saved
+            .as_ref()
+            .map(|s| s.account_id.clone())
+            .unwrap_or_else(|| "<ACCOUNT_ID>".into());
+        let name = args
+            .override_username
+            .clone()
+            .or_else(|| saved.map(|s| s.display_name))
+            .unwrap_or_else(|| "<DISPLAY_NAME>".into());
+        let ovt = if ig.requires_ot {
+            Some(PathBuf::from("<OWNERSHIP_TOKEN_FILE>"))
+        } else {
+            None
+        };
+        ("<EXCHANGE_CODE>".to_string(), acc, name, ovt)
     } else {
         let (client, session) = ctx.authenticated_client().await?;
         info!("Requesting one-time Epic exchange code...");
@@ -164,7 +180,7 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
             .override_username
             .clone()
             .unwrap_or(session.display_name);
-        (ex.code, session.account_id, name, ovt)
+        (ex.code.expose().to_string(), session.account_id, name, ovt)
     };
 
     let (default_lang, _) = ctx.config.locale_parts();
@@ -191,10 +207,8 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
     }
 
     let mut user_args = Vec::new();
-    if let Some(cfg_args) = &game_cfg.start_params
-        && let Some(parts) = shlex::split(cfg_args)
-    {
-        user_args.extend(parts);
+    if let Some(cfg_args) = &game_cfg.start_params {
+        user_args.extend(split_game_args(cfg_args));
     }
     user_args.extend(args.extra_args);
 
@@ -229,11 +243,9 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
         let cmdline = argv
             .iter()
             .map(|a| {
-                if a.contains(' ') {
-                    format!("\"{a}\"")
-                } else {
-                    a.clone()
-                }
+                shlex::try_quote(a)
+                    .map(|q| q.into_owned())
+                    .unwrap_or_else(|_| format!("{a:?}"))
             })
             .collect::<Vec<_>>()
             .join(" ");
@@ -276,6 +288,45 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
     Ok(())
 }
 
+/// Splits game command-line arguments on whitespace while respecting double/single quotes
+/// WITHOUT treating Windows backslashes (`\`) as escape characters (matching non-POSIX splitting).
+pub(crate) fn split_game_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut has_token = false;
+
+    for ch in input.chars() {
+        match in_quote {
+            Some(q) if ch == q => {
+                in_quote = None;
+            }
+            Some(_) => {
+                cur.push(ch);
+            }
+            None if ch == '"' || ch == '\'' => {
+                in_quote = Some(ch);
+                has_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if has_token || !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                has_token = true;
+            }
+        }
+    }
+
+    if has_token || !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
 fn write_ovt_file(
     tmp_dir: &std::path::Path,
     ns: &str,
@@ -283,7 +334,8 @@ fn write_ovt_file(
     bytes: &[u8],
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(tmp_dir)?;
-    let target = tmp_dir.join(format!("{ns}{cat_id}.ovt"));
+    let safe_name = sanitize_filename_component(&format!("{ns}{cat_id}"));
+    let target = tmp_dir.join(format!("{safe_name}.ovt"));
     let mut tmp = Builder::new()
         .prefix(".ovt.")
         .suffix(".tmp")
@@ -298,4 +350,22 @@ fn write_ovt_file(
     tmp.as_file().sync_all()?;
     tmp.persist(&target).map_err(|e| e.error)?;
     Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_game_args_preserves_windows_backslashes_and_quotes() {
+        let parsed = split_game_args(r#"-config=Data\game.ini -path="C:\My Games\Test" -windowed"#);
+        assert_eq!(
+            parsed,
+            vec![
+                r"-config=Data\game.ini",
+                r"-path=C:\My Games\Test",
+                "-windowed",
+            ]
+        );
+    }
 }

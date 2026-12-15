@@ -8,9 +8,13 @@ use tracing::{debug, warn};
 use crate::error::{DownloaderError, Result};
 
 /// Clears the read-only permission bit on a path if it exists so overwrite/removal succeeds.
+/// Skips symlinks so the symlink target's permissions are never altered.
 /// On Unix, only adds owner-write (`0o200`) rather than making the file world-writable.
 pub fn clear_readonly(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
         let mut perms = meta.permissions();
         if perms.readonly() {
             #[cfg(unix)]
@@ -37,7 +41,10 @@ pub fn check_free_space(target_dir: &Path, required_bytes: u64) -> Result<()> {
     while !probe.exists() {
         match probe.parent() {
             Some(p) if !p.as_os_str().is_empty() => probe = p,
-            _ => break,
+            _ => {
+                probe = Path::new(".");
+                break;
+            }
         }
     }
     let available = fs2::available_space(probe)?;
@@ -96,20 +103,68 @@ pub fn uninstall_manifest_files(install_dir: &Path, manifest: &Manifest) -> Resu
 }
 
 /// Moves a game directory from `src` to `dst`.
-/// Uses atomic `fs::rename` on the same filesystem, falling back to recursive copy + remove on `EXDEV`.
+/// Rejects moving a directory into itself or its own descendant.
+/// Uses atomic `fs::rename` on the same filesystem, falling back to space-checked
+/// recursive copy + remove on `EXDEV`.
 pub fn move_directory(src: &Path, dst: &Path) -> Result<()> {
+    let canon_src = fs::canonicalize(src)?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    match fs::rename(src, dst) {
+    let resolved_dst = if dst.exists() {
+        fs::canonicalize(dst)?
+    } else if let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) {
+        fs::canonicalize(parent)?.join(name)
+    } else {
+        dst.to_path_buf()
+    };
+
+    if resolved_dst == canon_src {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source and destination directories are identical",
+        )
+        .into());
+    }
+    if resolved_dst.starts_with(&canon_src) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot move a directory inside itself",
+        )
+        .into());
+    }
+
+    match fs::rename(&canon_src, &resolved_dst) {
         Ok(()) => Ok(()),
         Err(e) if is_cross_device(&e) => {
-            copy_dir_recursive(src, dst)?;
-            fs::remove_dir_all(src)?;
+            let needed = dir_disk_size(&canon_src);
+            let target_parent = resolved_dst.parent().unwrap_or(&resolved_dst);
+            check_free_space(target_parent, needed)?;
+            copy_dir_recursive(&canon_src, &resolved_dst)?;
+            fs::remove_dir_all(&canon_src)?;
             Ok(())
         }
         Err(e) => Err(e.into()),
     }
+}
+
+fn dir_disk_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if meta.is_dir() {
+        let mut total = 0u64;
+        if let Ok(rd) = fs::read_dir(path) {
+            for e in rd.flatten() {
+                total = total.saturating_add(dir_disk_size(&e.path()));
+            }
+        }
+        return total;
+    }
+    0
 }
 
 fn is_cross_device(err: &std::io::Error) -> bool {
@@ -150,4 +205,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn move_directory_rejects_self_and_descendant() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("GameA");
+        fs::create_dir_all(&src).unwrap();
+
+        assert!(move_directory(&src, &src).is_err());
+        assert!(move_directory(&src, &src.join("nested").join("GameA")).is_err());
+    }
+
+    #[test]
+    fn check_free_space_handles_nonexistent_relative_path() {
+        assert!(check_free_space(Path::new("nonexistent_rel_a/b/c"), 1).is_ok());
+    }
 }
