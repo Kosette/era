@@ -167,10 +167,68 @@ impl AppContext {
         Ok(games)
     }
 
+    pub fn acquire_ops_lock(&self) -> Result<era_store::OpsLock> {
+        Ok(era_store::OpsLock::try_acquire(&self.paths)?)
+    }
+
     pub fn resolve_app(&self, query: &str) -> Result<String> {
         self.db
             .resolve_app_name(query, &self.config.aliases)
             .map_err(Into::into)
+    }
+
+    /// Resolves `query` to a [`LibraryGame`] for `platform`, refreshing the cached
+    /// library from Epic at most once if the title or platform record is missing.
+    pub async fn resolve_library_game(
+        &mut self,
+        client: &EpicClient,
+        query: &str,
+        platform: &str,
+    ) -> Result<LibraryGame> {
+        let mut refreshed = false;
+        let app_name = match self.resolve_app(query) {
+            Ok(name) => name,
+            Err(_) => {
+                self.refresh_library(client, platform).await?;
+                refreshed = true;
+                self.resolve_app(query)?
+            }
+        };
+
+        if let Some(game) = self.db.get_library_game(&app_name, platform)? {
+            return Ok(game);
+        }
+
+        if !refreshed {
+            self.refresh_library(client, platform).await?;
+        }
+
+        self.db
+            .get_library_game(&app_name, platform)?
+            .with_context(|| format!("App '{app_name}' not found for platform '{platform}'"))
+    }
+
+    /// Fetches, parses, and decrypts the latest live manifest for `game` on `platform`.
+    pub async fn fetch_decrypted_manifest(
+        &self,
+        client: &EpicClient,
+        game: &LibraryGame,
+        platform: &str,
+        disable_https: bool,
+    ) -> Result<(era_manifest::Manifest, era_api::ManifestDownloadInfo)> {
+        let info = client
+            .get_manifest_download_info(
+                &game.namespace,
+                &game.catalog_item_id,
+                &game.app_name,
+                platform,
+                "Live",
+            )
+            .await?;
+        let raw = client.download_manifest_bytes(&info, disable_https).await?;
+        let mut manifest = era_manifest::Manifest::parse(&raw)?;
+        manifest.decrypt(&info.secrets)?;
+        Ok((manifest, info))
     }
 
     pub fn confirm(&self, prompt: &str) -> Result<bool> {

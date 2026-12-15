@@ -32,7 +32,6 @@ pub struct ApiEndpoints {
     pub catalog_base: String,
     pub ecommerce_base: String,
     pub datastorage_base: String,
-    pub library_base: String,
 }
 
 impl Default for ApiEndpoints {
@@ -45,7 +44,6 @@ impl Default for ApiEndpoints {
                 "https://ecommerceintegration-public-service-ecomprod02.ol.epicgames.com".into(),
             datastorage_base:
                 "https://datastorage-public-service-liveegs.live.use1a.on.epicgames.com".into(),
-            library_base: "https://library-service.live.use1a.on.epicgames.com".into(),
         }
     }
 }

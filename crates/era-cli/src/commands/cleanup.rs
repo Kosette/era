@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use era_downloader::entry_disk_size;
 use serde::Serialize;
 use tracing::{debug, warn};
 
@@ -24,6 +25,12 @@ pub struct CleanupReport {
 }
 
 pub fn cmd_cleanup(ctx: &mut AppContext, args: CleanupArgs) -> Result<()> {
+    let _ops_lock = if !args.dry_run {
+        Some(ctx.acquire_ops_lock()?)
+    } else {
+        None
+    };
+
     let mut report = CleanupReport {
         dry_run: args.dry_run,
         ..Default::default()
@@ -176,25 +183,6 @@ pub fn cmd_cleanup(ctx: &mut AppContext, args: CleanupArgs) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn entry_disk_size(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.is_file() {
-        return meta.len();
-    }
-    if meta.is_dir() {
-        let mut total = 0u64;
-        if let Ok(rd) = fs::read_dir(path) {
-            for e in rd.flatten() {
-                total = total.saturating_add(entry_disk_size(&e.path()));
-            }
-        }
-        return total;
-    }
-    0
 }
 
 fn db_files_size(db_path: &Path) -> u64 {

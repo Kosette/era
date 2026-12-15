@@ -2,6 +2,7 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod lock;
 pub mod paths;
 
 use std::io::Write;
@@ -11,8 +12,9 @@ use tempfile::NamedTempFile;
 
 pub use auth::AuthStore;
 pub use config::{EraConfig, GameConfig, GeneralConfig, LaunchConfig};
-pub use db::{InstalledGame, LibraryGame, StateDb};
+pub use db::{InstalledGame, LibraryGame, SCHEMA_VERSION, StateDb};
 pub use error::{Result, StoreError};
+pub use lock::OpsLock;
 pub use paths::EraPaths;
 
 /// Atomically stores a raw manifest blob under `<manifests_dir>/<key>.manifest`.
@@ -137,5 +139,60 @@ mod tests {
         assert!(resumed.contains("g2"));
         db.clear_resume("Anemone").unwrap();
         assert!(db.load_resumed_chunks("Anemone", "b1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn state_db_schema_version_migration_and_future_version_guard() {
+        let dir = TempDir::new().unwrap();
+        let paths = EraPaths::resolve(Some(dir.path())).unwrap();
+        paths.ensure_dirs().unwrap();
+
+        {
+            let db = StateDb::open(&paths.db_file).unwrap();
+            assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        }
+
+        // Re-opening at the same schema version must be a clean no-op.
+        {
+            let db = StateDb::open(&paths.db_file).unwrap();
+            assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        }
+
+        // Simulate a newer database written by a future version of `era`.
+        {
+            let raw = rusqlite::Connection::open(&paths.db_file).unwrap();
+            raw.execute_batch("PRAGMA user_version = 999;").unwrap();
+        }
+
+        let err = match StateDb::open(&paths.db_file) {
+            Ok(_) => panic!("expected UnsupportedSchemaVersion error"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            StoreError::UnsupportedSchemaVersion {
+                found: 999,
+                supported: SCHEMA_VERSION,
+            }
+        ));
+    }
+
+    #[test]
+    fn ops_lock_prevents_concurrent_writers_and_releases_on_drop() {
+        let dir = TempDir::new().unwrap();
+        let paths = EraPaths::resolve(Some(dir.path())).unwrap();
+        paths.ensure_dirs().unwrap();
+
+        let lock1 = OpsLock::try_acquire(&paths).unwrap();
+        let err = match OpsLock::try_acquire(&paths) {
+            Ok(_) => panic!("second concurrent OpsLock must fail"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, StoreError::OperationInProgress(_)));
+
+        drop(lock1);
+
+        // Re-acquiring after drop must succeed cleanly.
+        let _lock2 = OpsLock::try_acquire(&paths).unwrap();
     }
 }

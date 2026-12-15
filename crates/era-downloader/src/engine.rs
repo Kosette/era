@@ -166,39 +166,24 @@ pub async fn execute_install_plan(
             .pool_max_idle_per_host(config.max_concurrency.max(4))
             .build()?;
 
-        let secrets = Arc::new(config.secrets);
-        let preferred_cdn = Arc::new(AtomicUsize::new(0));
         let concurrency = config.max_concurrency.clamp(1, 64);
-        let max_retries = config.max_retries.max(1);
         let (stop_tx, stop_rx) = watch::channel(false);
+        let worker_ctx = Arc::new(ChunkWorkerCtx {
+            http,
+            base_urls,
+            preferred_cdn: AtomicUsize::new(0),
+            secrets: Arc::new(config.secrets),
+            writer: Arc::clone(&writer),
+            stats: Arc::clone(&stats),
+            resume_tx,
+            max_retries: config.max_retries.max(1),
+        });
 
         let mut results = stream::iter(plan.chunks.into_iter().map(|chunk| {
-            let http = http.clone();
-            let base_urls = Arc::clone(&base_urls);
-            let preferred_cdn = Arc::clone(&preferred_cdn);
-            let secrets = Arc::clone(&secrets);
-            let writer = Arc::clone(&writer);
-            let stats = Arc::clone(&stats);
-            let resume_tx = resume_tx.clone();
+            let ctx = Arc::clone(&worker_ctx);
             let cancel_rx = cancel_rx.clone();
             let stop_rx = stop_rx.clone();
-
-            async move {
-                process_single_chunk(
-                    chunk,
-                    http,
-                    base_urls,
-                    preferred_cdn,
-                    secrets,
-                    writer,
-                    stats,
-                    resume_tx,
-                    cancel_rx,
-                    stop_rx,
-                    max_retries,
-                )
-                .await
-            }
+            async move { process_single_chunk(chunk, ctx, cancel_rx, stop_rx).await }
         }))
         .buffer_unordered(concurrency);
 
@@ -237,26 +222,29 @@ pub async fn execute_install_plan(
 /// Maximum compressed wire size accepted for a single chunk download (32 MiB).
 const MAX_CHUNK_WIRE_BYTES: usize = 32 * 1024 * 1024;
 
-#[allow(clippy::too_many_arguments)]
-async fn process_single_chunk(
-    planned: PlannedChunk,
+struct ChunkWorkerCtx {
     http: Client,
     base_urls: Arc<Vec<String>>,
-    preferred_cdn: Arc<AtomicUsize>,
+    preferred_cdn: AtomicUsize,
     secrets: Arc<HashMap<String, Zeroizing<String>>>,
     writer: Arc<ScatterWriter>,
     stats: Arc<DownloadStats>,
     resume_tx: Option<mpsc::UnboundedSender<String>>,
+    max_retries: usize,
+}
+
+async fn process_single_chunk(
+    planned: PlannedChunk,
+    ctx: Arc<ChunkWorkerCtx>,
     mut cancel_rx: watch::Receiver<bool>,
     mut stop_rx: watch::Receiver<bool>,
-    max_retries: usize,
 ) -> Result<()> {
     let guid_str = planned.info.guid.to_dashed_lower();
     let expected_sha = planned.info.sha_hash;
     let expected_rolling = planned.info.rolling_hash;
     let mut last_err = String::new();
 
-    for attempt in 0..max_retries {
+    for attempt in 0..ctx.max_retries {
         if *cancel_rx.borrow() || *stop_rx.borrow() {
             return Err(DownloaderError::Cancelled);
         }
@@ -272,12 +260,12 @@ async fn process_single_chunk(
             }
         }
 
-        let cdn_idx = (preferred_cdn.load(Ordering::Relaxed) + attempt) % base_urls.len();
-        let url = format!("{}/{}", base_urls[cdn_idx], planned.cdn_path);
+        let cdn_idx = (ctx.preferred_cdn.load(Ordering::Relaxed) + attempt) % ctx.base_urls.len();
+        let url = format!("{}/{}", ctx.base_urls[cdn_idx], planned.cdn_path);
         debug!(%url, attempt, "Fetching chunk");
 
         let fetch_res = tokio::select! {
-            res = fetch_chunk_bounded(&http, &url, MAX_CHUNK_WIRE_BYTES) => Some(res),
+            res = fetch_chunk_bounded(&ctx.http, &url, MAX_CHUNK_WIRE_BYTES) => Some(res),
             _ = wait_cancelled(&mut cancel_rx, &mut stop_rx) => None,
         };
 
@@ -285,34 +273,40 @@ async fn process_single_chunk(
             None => return Err(DownloaderError::Cancelled),
             Some(Ok(b)) => b,
             Some(Err(ChunkFetchErr::HttpStatus(status))) => {
-                last_err = format!("HTTP {status} from {}", base_urls[cdn_idx]);
+                last_err = format!("HTTP {status} from {}", ctx.base_urls[cdn_idx]);
                 warn!(%guid_str, attempt, %status, "Chunk HTTP error; failing over");
-                if base_urls.len() > 1 {
-                    preferred_cdn.store((cdn_idx + 1) % base_urls.len(), Ordering::Relaxed);
+                if ctx.base_urls.len() > 1 {
+                    ctx.preferred_cdn
+                        .store((cdn_idx + 1) % ctx.base_urls.len(), Ordering::Relaxed);
                 }
                 continue;
             }
             Some(Err(ChunkFetchErr::TooLarge(limit))) => {
-                last_err = format!("chunk exceeded {limit} bytes from {}", base_urls[cdn_idx]);
+                last_err = format!(
+                    "chunk exceeded {limit} bytes from {}",
+                    ctx.base_urls[cdn_idx]
+                );
                 warn!(%guid_str, attempt, limit, "Oversized chunk response; failing over");
-                if base_urls.len() > 1 {
-                    preferred_cdn.store((cdn_idx + 1) % base_urls.len(), Ordering::Relaxed);
+                if ctx.base_urls.len() > 1 {
+                    ctx.preferred_cdn
+                        .store((cdn_idx + 1) % ctx.base_urls.len(), Ordering::Relaxed);
                 }
                 continue;
             }
             Some(Err(ChunkFetchErr::Transport(e))) => {
-                last_err = format!("transport error from {}: {e}", base_urls[cdn_idx]);
+                last_err = format!("transport error from {}: {e}", ctx.base_urls[cdn_idx]);
                 warn!(%guid_str, attempt, error = %e, "Chunk transport error; retrying");
-                if base_urls.len() > 1 {
-                    preferred_cdn.store((cdn_idx + 1) % base_urls.len(), Ordering::Relaxed);
+                if ctx.base_urls.len() > 1 {
+                    ctx.preferred_cdn
+                        .store((cdn_idx + 1) % ctx.base_urls.len(), Ordering::Relaxed);
                 }
                 continue;
             }
         };
 
         let compressed_len = raw_bytes.len() as u64;
-        let secrets_cloned = Arc::clone(&secrets);
-        let writer_cloned = Arc::clone(&writer);
+        let secrets_cloned = Arc::clone(&ctx.secrets);
+        let writer_cloned = Arc::clone(&ctx.writer);
         let targets = planned.targets.clone();
         let guid_for_blocking = guid_str.clone();
 
@@ -335,18 +329,20 @@ async fn process_single_chunk(
 
         match blocking_res {
             Ok((decomp_len, written)) => {
-                stats
+                ctx.stats
                     .bytes_downloaded
                     .fetch_add(compressed_len, Ordering::Relaxed);
-                stats
+                ctx.stats
                     .bytes_decompressed
                     .fetch_add(decomp_len, Ordering::Relaxed);
-                stats.bytes_written.fetch_add(written, Ordering::Relaxed);
-                stats.chunks_completed.fetch_add(1, Ordering::Relaxed);
-                stats
+                ctx.stats
+                    .bytes_written
+                    .fetch_add(written, Ordering::Relaxed);
+                ctx.stats.chunks_completed.fetch_add(1, Ordering::Relaxed);
+                ctx.stats
                     .files_completed
-                    .store(writer.files_completed(), Ordering::Relaxed);
-                if let Some(tx) = &resume_tx {
+                    .store(ctx.writer.files_completed(), Ordering::Relaxed);
+                if let Some(tx) = &ctx.resume_tx {
                     let _ = tx.send(guid_str);
                 }
                 return Ok(());

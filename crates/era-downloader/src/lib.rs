@@ -9,7 +9,8 @@ pub use engine::{DownloadConfig, DownloadStats, StatsSnapshot, execute_install_p
 pub use error::{DownloaderError, Result};
 pub use fs_ops::{
     check_existing_path_contained, check_free_space, clear_readonly, ensure_safe_parent_dirs,
-    move_directory, reject_if_symlink, uninstall_manifest_files,
+    entry_disk_size, move_directory, reject_if_symlink, remove_entry_nofollow,
+    uninstall_manifest_files,
 };
 pub use planner::{InstallPlan, PlanOptions, PlanSummary, build_install_plan};
 pub use verify::{
@@ -408,9 +409,8 @@ mod tests {
         )
         .unwrap();
 
-        // Must ALWAYS use staging even when overwriting an "added" file, and resume chunk 1!
+        // All files unconditionally use `.era.tmp` staging and chunk 1 should be resumed.
         assert_eq!(plan.files.len(), 1);
-        assert!(plan.files[0].use_staging);
         assert!(plan.files[0].resume_existing_staging);
         assert_eq!(plan.summary.chunks_resumed, 1);
         assert_eq!(plan.summary.chunks_to_download, 1);
@@ -510,5 +510,81 @@ mod tests {
         let rep2 = verify_manifest_files(&dir2, &m2, None).unwrap();
         assert!(!rep2.is_valid());
         assert_eq!(rep2.corrupted_files.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancellation_drains_cleanly_and_preserves_target_integrity() {
+        let tmp = TempDir::new().unwrap();
+        let install_dir = tmp.path().join("game");
+        std::fs::create_dir_all(&install_dir).unwrap();
+
+        let payload = vec![0x5Au8; 64 * 1024];
+        let chunk = Chunk::from_data(payload.clone(), true).unwrap();
+        let wire = chunk.serialize(true).unwrap();
+        let ci = ChunkInfo {
+            guid: chunk.header.guid,
+            rolling_hash: chunk.header.rolling_hash,
+            sha_hash: chunk.header.sha_hash.unwrap(),
+            group_num: chunk.header.guid.computed_group_num(),
+            window_size: chunk.data.len() as u32,
+            file_size: wire.len() as i64,
+            secret_guid: None,
+            window_size_compressed: 0,
+            encryption_tag: None,
+        };
+
+        let mut manifest = Manifest::default();
+        manifest.meta.feature_level = 18;
+        manifest.meta.app_name = "CancelApp".into();
+        manifest.chunks.push(ci.clone());
+        manifest.files.push(FileManifest {
+            filename: "important.dat".into(),
+            sha_hash: Sha1::digest(&payload).into(),
+            file_size: payload.len() as u64,
+            chunk_parts: vec![ChunkPart {
+                guid: ci.guid,
+                offset: 0,
+                size: payload.len() as u32,
+                file_offset: 0,
+            }],
+            ..Default::default()
+        });
+
+        // Pre-populate an existing target file; cancellation must leave it untouched.
+        std::fs::write(install_dir.join("important.dat"), b"keep_intact").unwrap();
+
+        let plan =
+            build_install_plan(&install_dir, &manifest, None, &PlanOptions::default()).unwrap();
+
+        let mut blobs = HashMap::new();
+        blobs.insert(ci.cdn_path(18), wire);
+        let cdn = start_cdn(Arc::new(MockCdn {
+            blobs,
+            flaky_path: None,
+            flaky_hits: AtomicUsize::new(0),
+        }))
+        .await;
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        cancel_tx.send(true).unwrap();
+
+        let err = execute_install_plan(
+            plan,
+            DownloadConfig {
+                base_urls: vec![cdn],
+                ..Default::default()
+            },
+            Arc::new(DownloadStats::default()),
+            None,
+            cancel_rx,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, DownloaderError::Cancelled));
+        assert_eq!(
+            std::fs::read(install_dir.join("important.dat")).unwrap(),
+            b"keep_intact"
+        );
     }
 }

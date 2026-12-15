@@ -7,9 +7,6 @@ pub enum DownloaderError {
     #[error("manifest error: {0}")]
     Manifest(#[from] era_manifest::ManifestError),
 
-    #[error("store error: {0}")]
-    Store(#[from] era_store::StoreError),
-
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 

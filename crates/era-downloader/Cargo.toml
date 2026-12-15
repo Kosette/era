@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 era-manifest.workspace = true
-era-store.workspace = true
 fs2.workspace = true
 futures.workspace = true
 hex.workspace = true

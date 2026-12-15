@@ -13,6 +13,7 @@ pub struct EraPaths {
     pub db_file: PathBuf,
     pub auth_file: PathBuf,
     pub auth_lock_file: PathBuf,
+    pub ops_lock_file: PathBuf,
 }
 
 impl EraPaths {
@@ -35,6 +36,7 @@ impl EraPaths {
         let db_file = data_dir.join("state.db");
         let auth_file = data_dir.join("auth.json");
         let auth_lock_file = data_dir.join("auth.lock");
+        let ops_lock_file = data_dir.join("ops.lock");
 
         Ok(Self {
             config_dir,
@@ -45,6 +47,7 @@ impl EraPaths {
             db_file,
             auth_file,
             auth_lock_file,
+            ops_lock_file,
         })
     }
 

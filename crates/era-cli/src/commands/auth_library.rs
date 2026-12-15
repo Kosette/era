@@ -291,17 +291,11 @@ pub async fn cmd_info(ctx: &mut AppContext, args: InfoArgs) -> Result<()> {
             },
         };
         if let Some(client) = client {
-            match fetch_decrypted_manifest(
-                &client,
-                &g.namespace,
-                &g.catalog_item_id,
-                &g.app_name,
-                &platform,
-                ctx.config.general.disable_https,
-            )
-            .await
+            match ctx
+                .fetch_decrypted_manifest(&client, g, &platform, ctx.config.general.disable_https)
+                .await
             {
-                Ok(m) => Some(m),
+                Ok((m, _)) => Some(m),
                 Err(e) => {
                     tracing::warn!(
                         app = %g.app_name,
@@ -386,23 +380,6 @@ fn print_manifest_summary(m: &Manifest) {
     }
 }
 
-async fn fetch_decrypted_manifest(
-    client: &era_api::EpicClient,
-    namespace: &str,
-    catalog_item_id: &str,
-    app_name: &str,
-    platform: &str,
-    disable_https: bool,
-) -> Result<Manifest> {
-    let info = client
-        .get_manifest_download_info(namespace, catalog_item_id, app_name, platform, "Live")
-        .await?;
-    let raw = client.download_manifest_bytes(&info, disable_https).await?;
-    let mut m = Manifest::parse(&raw)?;
-    m.decrypt(&info.secrets)?;
-    Ok(m)
-}
-
 fn load_cached_installed_manifest(
     ctx: &AppContext,
     installed: Option<&era_store::InstalledGame>,
@@ -416,7 +393,13 @@ fn load_cached_installed_manifest(
     let Some(raw) = load_manifest_blob(&ctx.paths, &ig.manifest_file)? else {
         return Ok(None);
     };
-    Ok(Some(Manifest::parse(&raw)?))
+    let manifest = Manifest::parse(&raw).with_context(|| {
+        format!(
+            "Cached manifest '{}' for '{}' is corrupted; run `era repair --update {}` to re-fetch it",
+            ig.manifest_file, ig.app_name, ig.app_name
+        )
+    })?;
+    Ok(Some(manifest))
 }
 
 pub async fn cmd_list_files(ctx: &mut AppContext, args: ListFilesArgs) -> Result<()> {
@@ -424,37 +407,27 @@ pub async fn cmd_list_files(ctx: &mut AppContext, args: ListFilesArgs) -> Result
         let raw = std::fs::read(&args.target)?;
         Manifest::parse(&raw)?
     } else {
-        let app_name = ctx.resolve_app(&args.target)?;
-        if let Some(ig) = ctx.db.get_installed_game(&app_name)?
-            && let Some(raw) = load_manifest_blob(&ctx.paths, &ig.manifest_file)?
-        {
-            Manifest::parse(&raw)?
+        let cached = ctx
+            .resolve_app(&args.target)
+            .ok()
+            .and_then(|app_name| ctx.db.get_installed_game(&app_name).ok().flatten());
+
+        if let Some(m) = load_cached_installed_manifest(ctx, cached.as_ref())? {
+            m
         } else {
             let platform = ctx.default_platform(args.platform.as_deref()).to_string();
             let (client, _) = ctx.authenticated_client().await?;
-            let game = match ctx.db.get_library_game(&app_name, &platform)? {
-                Some(g) => g,
-                None => {
-                    ctx.refresh_library(&client, &platform).await?;
-                    ctx.db
-                        .get_library_game(&app_name, &platform)?
-                        .with_context(|| format!("App '{app_name}' not found for {platform}"))?
-                }
-            };
-            let info = client
-                .get_manifest_download_info(
-                    &game.namespace,
-                    &game.catalog_item_id,
-                    &game.app_name,
+            let game = ctx
+                .resolve_library_game(&client, &args.target, &platform)
+                .await?;
+            let (m, _) = ctx
+                .fetch_decrypted_manifest(
+                    &client,
+                    &game,
                     &platform,
-                    "Live",
+                    ctx.config.general.disable_https,
                 )
                 .await?;
-            let raw = client
-                .download_manifest_bytes(&info, ctx.config.general.disable_https)
-                .await?;
-            let mut m = Manifest::parse(&raw)?;
-            m.decrypt(&info.secrets)?;
             m
         }
     };

@@ -664,7 +664,6 @@ version = "0.1.1"
 dependencies = [
  "axum",
  "era-manifest",
- "era-store",
  "fs2",
  "futures",
  "hex",
@@ -711,7 +710,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
- "tracing",
  "zeroize",
 ]
 

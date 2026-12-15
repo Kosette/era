@@ -55,6 +55,9 @@ pub struct InstalledGame {
     pub installed_at: DateTime<Utc>,
 }
 
+/// Current SQLite schema version stored in `PRAGMA user_version`.
+pub const SCHEMA_VERSION: i64 = 1;
+
 pub struct StateDb {
     conn: Connection,
 }
@@ -64,66 +67,100 @@ impl StateDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
-
-            CREATE TABLE IF NOT EXISTS library_games (
-                app_name TEXT NOT NULL,
-                platform TEXT NOT NULL,
-                title TEXT NOT NULL,
-                namespace TEXT NOT NULL,
-                catalog_item_id TEXT NOT NULL,
-                is_dlc INTEGER NOT NULL DEFAULT 0,
-                build_version TEXT NOT NULL DEFAULT '',
-                folder_name TEXT NOT NULL DEFAULT '',
-                can_run_offline INTEGER NOT NULL DEFAULT 1,
-                requires_ot INTEGER NOT NULL DEFAULT 0,
-                cloud_save_folder TEXT,
-                cloud_save_folder_mac TEXT,
-                cloud_include_json TEXT NOT NULL DEFAULT '[]',
-                cloud_exclude_json TEXT NOT NULL DEFAULT '[]',
-                additional_cmd TEXT,
-                third_party_store TEXT,
-                main_game_item_id TEXT,
-                base_urls_json TEXT NOT NULL DEFAULT '[]',
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (app_name, platform)
-            );
-
-            CREATE TABLE IF NOT EXISTS installed_games (
-                app_name TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                platform TEXT NOT NULL,
-                version TEXT NOT NULL,
-                install_path TEXT NOT NULL,
-                executable TEXT NOT NULL,
-                launch_params TEXT NOT NULL DEFAULT '',
-                install_size INTEGER NOT NULL DEFAULT 0,
-                install_tags_json TEXT NOT NULL DEFAULT '[]',
-                is_dlc INTEGER NOT NULL DEFAULT 0,
-                can_run_offline INTEGER NOT NULL DEFAULT 1,
-                requires_ot INTEGER NOT NULL DEFAULT 0,
-                save_path TEXT,
-                manifest_file TEXT NOT NULL DEFAULT '',
-                base_urls_json TEXT NOT NULL DEFAULT '[]',
-                needs_verification INTEGER NOT NULL DEFAULT 0,
-                installed_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS download_resume (
-                app_name TEXT NOT NULL,
-                build_id TEXT NOT NULL,
-                chunk_guid TEXT NOT NULL,
-                PRIMARY KEY (app_name, build_id, chunk_guid)
-            );
             ",
         )?;
+
+        Self::migrate(&mut conn)?;
         Ok(Self { conn })
+    }
+
+    /// Returns the database's current `PRAGMA user_version`.
+    pub fn schema_version(&self) -> Result<i64> {
+        let v: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(v)
+    }
+
+    fn migrate(conn: &mut Connection) -> Result<()> {
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current > SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: current,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if current == SCHEMA_VERSION {
+            return Ok(());
+        }
+
+        let tx = conn.transaction()?;
+        if current < 1 {
+            tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS library_games (
+                    app_name TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    catalog_item_id TEXT NOT NULL,
+                    is_dlc INTEGER NOT NULL DEFAULT 0,
+                    build_version TEXT NOT NULL DEFAULT '',
+                    folder_name TEXT NOT NULL DEFAULT '',
+                    can_run_offline INTEGER NOT NULL DEFAULT 1,
+                    requires_ot INTEGER NOT NULL DEFAULT 0,
+                    cloud_save_folder TEXT,
+                    cloud_save_folder_mac TEXT,
+                    cloud_include_json TEXT NOT NULL DEFAULT '[]',
+                    cloud_exclude_json TEXT NOT NULL DEFAULT '[]',
+                    additional_cmd TEXT,
+                    third_party_store TEXT,
+                    main_game_item_id TEXT,
+                    base_urls_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (app_name, platform)
+                );
+
+                CREATE TABLE IF NOT EXISTS installed_games (
+                    app_name TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    install_path TEXT NOT NULL,
+                    executable TEXT NOT NULL,
+                    launch_params TEXT NOT NULL DEFAULT '',
+                    install_size INTEGER NOT NULL DEFAULT 0,
+                    install_tags_json TEXT NOT NULL DEFAULT '[]',
+                    is_dlc INTEGER NOT NULL DEFAULT 0,
+                    can_run_offline INTEGER NOT NULL DEFAULT 1,
+                    requires_ot INTEGER NOT NULL DEFAULT 0,
+                    save_path TEXT,
+                    manifest_file TEXT NOT NULL DEFAULT '',
+                    base_urls_json TEXT NOT NULL DEFAULT '[]',
+                    needs_verification INTEGER NOT NULL DEFAULT 0,
+                    installed_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS download_resume (
+                    app_name TEXT NOT NULL,
+                    build_id TEXT NOT NULL,
+                    chunk_guid TEXT NOT NULL,
+                    PRIMARY KEY (app_name, build_id, chunk_guid)
+                );
+
+                PRAGMA user_version = 1;
+                ",
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn upsert_library_games(&mut self, games: &[LibraryGame]) -> Result<()> {

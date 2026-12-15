@@ -16,6 +16,7 @@ use lru::LruCache;
 use crate::error::{DownloaderError, Result};
 use crate::fs_ops::{
     check_existing_path_contained, clear_readonly, ensure_safe_parent_dirs, reject_if_symlink,
+    remove_entry_nofollow,
 };
 use crate::planner::{LocalCopySlice, PlannedFile, WriteSlice};
 
@@ -61,10 +62,6 @@ impl ScatterWriter {
         self.files_completed.load(Ordering::Relaxed)
     }
 
-    pub fn total_files(&self) -> usize {
-        self.slots.len()
-    }
-
     /// Finalizes any files that had 0 remaining slices (e.g., fully resumed or 0-slice).
     pub fn finalize_already_complete(&self) -> Result<()> {
         for (id, slot) in self.slots.iter().enumerate() {
@@ -95,7 +92,6 @@ impl ScatterWriter {
             src_offset,
             dst_offset,
             len,
-            ..
         } in &slot.plan.local_copies
         {
             let n = *len as usize;
@@ -200,16 +196,8 @@ impl ScatterWriter {
                     clear_readonly(&safe_staging);
                     open_existing_regular_file_rw(&safe_staging)?
                 } else {
-                    if let Ok(meta) = fs::symlink_metadata(&safe_staging) {
-                        if meta.file_type().is_symlink() {
-                            return Err(ManifestError::UnsafePath {
-                                path: safe_staging.display().to_string(),
-                                reason: "refusing to overwrite symlink staging file",
-                            }
-                            .into());
-                        }
-                        clear_readonly(&safe_staging);
-                        fs::remove_file(&safe_staging)?;
+                    if safe_staging.symlink_metadata().is_ok() {
+                        remove_entry_nofollow(&safe_staging)?;
                     }
                     // `create_new(true)` uses O_CREAT|O_EXCL / CREATE_NEW, never following symlinks.
                     let f = OpenOptions::new()
@@ -246,7 +234,7 @@ impl ScatterWriter {
         let plan = &self.slots[file_id].plan;
         let (safe_staging, safe_target) = self.resolve_safe_staging(plan)?;
 
-        if plan.use_staging && safe_staging.symlink_metadata().is_ok() {
+        if safe_staging.symlink_metadata().is_ok() {
             reject_if_symlink(&safe_staging)?;
 
             #[cfg(unix)]
@@ -338,19 +326,9 @@ fn rename_replace(src: &Path, dst: &Path) -> Result<()> {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
             }
-            if let Ok(meta) = fs::symlink_metadata(dst) {
-                clear_readonly(dst);
-                let rm_res = if meta.is_dir() && meta.file_type().is_symlink() {
-                    fs::remove_dir(dst)
-                } else {
-                    fs::remove_file(dst)
-                };
-                if let Err(e) = rm_res
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    last_err = Some(e);
-                    continue;
-                }
+            if let Err(e) = remove_entry_nofollow(dst) {
+                last_err = Some(e);
+                continue;
             }
             match fs::rename(src, dst) {
                 Ok(()) => return Ok(()),
@@ -384,10 +362,7 @@ pub fn apply_metadata_file_ops(
         let safe_tmp = safe_parent.join(tmp_name);
 
         reject_if_symlink(&safe_tmp)?;
-        if safe_tmp.symlink_metadata().is_ok() {
-            clear_readonly(&safe_tmp);
-            fs::remove_file(&safe_tmp)?;
-        }
+        let _ = remove_entry_nofollow(&safe_tmp)?;
         // Create empty staging file with O_CREAT|O_EXCL / CREATE_NEW and atomically rename.
         OpenOptions::new()
             .create_new(true)
@@ -409,14 +384,7 @@ pub fn apply_metadata_file_ops(
             })?;
         let safe_link = safe_parent.join(fname);
 
-        if let Ok(meta) = fs::symlink_metadata(&safe_link) {
-            clear_readonly(&safe_link);
-            if meta.is_dir() && meta.file_type().is_symlink() {
-                fs::remove_dir(&safe_link)?;
-            } else {
-                fs::remove_file(&safe_link)?;
-            }
-        }
+        let _ = remove_entry_nofollow(&safe_link)?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(rel_target, &safe_link)?;
         #[cfg(windows)]
@@ -445,16 +413,7 @@ pub fn apply_metadata_file_ops(
     for rel_del in files_to_delete {
         let rel_del = rel_del.as_ref();
         let safe_path = check_existing_path_contained(install_dir, rel_del, true)?;
-        clear_readonly(&safe_path);
-        match fs::symlink_metadata(&safe_path) {
-            Ok(meta) if meta.is_dir() && meta.file_type().is_symlink() => {
-                let _ = fs::remove_dir(&safe_path);
-            }
-            Ok(_) => {
-                let _ = fs::remove_file(&safe_path);
-            }
-            Err(_) => {}
-        }
+        let _ = remove_entry_nofollow(&safe_path);
     }
 
     Ok(())

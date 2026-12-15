@@ -6,16 +6,16 @@ A fast, lightweight, memory-safe CLI client for the Epic Games Store written in 
 
 - **Low-Memory Chunk Fan-Out Downloader**: Indexes chunks to destination file slices and scatter-writes each verified chunk directly via positional I/O over a bounded open-file LRU pool, keeping peak memory usage low (`~32–64 MiB`).
 - **HTTP/2 Async Concurrency & CDN Failover**: Built on `tokio` + `reqwest` (`rustls`, HTTP/2) with jittered exponential backoff and automatic mirror failover on transport errors, 5xx responses, or hash mismatches.
-- **Delta Patching & Chunk-Level Resume**: Reuses unchanged chunks directly from local disk into atomic `.era.tmp` staging files during updates, and records completed chunks in an ACID SQLite WAL journal (`state.db`) for crash-safe resumption.
+- **Unified Atomic Staging, Delta Patching & Chunk-Level Resume**: Writes every file into an atomic `.era.tmp` staging file before committing (protecting existing files during overwrites and updates), reuses unchanged chunks directly from disk, and journals completed chunks in SQLite WAL (`state.db`) for crash-safe resumption.
 - **Cryptographic Integrity & Security Hardening**:
   - Supports binary (v12–v24, including v22+ AES-GCM encrypted manifests/chunks) and legacy JSON manifests.
   - Mandatory SHA-1 and rolling-hash verification on every chunk before writing to disk, with bounded decompression limits.
-  - Strict path traversal and symlink-escape validation on game manifests, delta manifests, and cloud saves.
-  - File-locked, `0600`-permissioned credential storage with `ZeroizeOnDrop` secret handling.
-- **Parallel Verification & Surgical Repair**: Multi-core SHA-1 file verification (`era verify`) powered by `rayon`, with targeted repair (`era repair`) that only re-downloads missing or corrupted files.
-- **Game Launching**: Online launch with one-time exchange codes and `.ovt` ownership tokens, offline mode, Wine/Proton prefix configuration, custom wrappers, pre-launch commands, and non-destructive `--dry-run` / `--json` inspection.
+  - Strict path-traversal validation and symlink-containment enforcement across installations, verification, uninstall, launch, and cloud saves.
+  - File-locked, `0600`-permissioned credential storage with `ZeroizeOnDrop` secret handling, plus a process-wide single-writer lock (`ops.lock`) to prevent concurrent mutating operations.
+- **Parallel Verification & Surgical Repair**: Multi-core SHA-1 file and symlink-target verification (`era verify`) powered by `rayon`, with targeted repair (`era repair`) that only re-downloads missing or corrupted files.
+- **Game Launching**: Online launch with one-time exchange codes and `.ovt` ownership tokens, offline mode, Wine/Proton prefix configuration (`no_wine` for native/Linux runners), custom wrappers, pre-launch commands, and non-destructive `--dry-run` / `--json` inspection.
 - **Epic Cloud Saves**: List, back up, bidirectionally sync (timestamp-aware with `CloudIncludeList`/`CloudExcludeList` filtering and two-phase chunk-before-manifest uploads), and clean broken manifests or orphaned cloud chunks.
-- **Native Configuration & Maintenance**: Clean `config.toml` + SQLite WAL state under standard XDG/OS directories (or isolated via `--data-dir` / `ERA_DATA_DIR`), fuzzy game name/alias resolution, shell completions, and `era cleanup` storage maintenance.
+- **Native Configuration & Maintenance**: Clean `config.toml` + versioned SQLite WAL state (`PRAGMA user_version`) under standard XDG/OS directories (or isolated via `--data-dir` / `ERA_DATA_DIR`), fuzzy game name/alias resolution, shell completions, and `era cleanup` storage maintenance.
 
 ## Quick Start
 
@@ -30,14 +30,14 @@ era status                         # Account, storage, and installation summary
 era list                           # List owned installable games
 era list --refresh --dlcs          # Force refresh metadata including DLCs
 era list-installed --check-updates # List installed games and check for updates
-era info <app_or_manifest>         # Inspect game metadata or a local .manifest file
+era info <app_or_manifest>         # Inspect metadata, download/install sizes & tags (supports --offline)
 era list-files <app> --hashlist    # List manifest files or sha1sum-compatible hashes
 
 # Install, Update, Verify & Manage
 era install <app>                  # Fresh install or chunk-reusing delta update
 era install <app> --dry-run        # Preview download & disk space plan (supports --json)
 era install <app> --no-https       # Plaintext HTTP downloads (e.g. LanCache)
-era verify <app>                   # Parallel SHA-1 integrity verification
+era verify <app>                   # Parallel SHA-1 & symlink integrity verification
 era repair <app>                   # Re-download only missing or corrupted files
 era import <app> <dir>             # Register an existing local game installation
 era move <app> <new_base_dir>      # Move an installation (supports cross-device copy)
@@ -67,7 +67,7 @@ era completions bash|zsh|fish      # Generate shell auto-completion scripts
 By default, `era` uses standard OS/XDG paths:
 
 - **Config**: `~/.config/era/config.toml` (Linux) / OS config directory
-- **Data**: `~/.local/share/era/` (`state.db`, `auth.json`, `manifests/`, `tmp/`)
+- **Data**: `~/.local/share/era/` (`state.db`, `auth.json`, `ops.lock`, `manifests/`, `tmp/`)
 
 Pass `--data-dir <PATH>` or set `ERA_DATA_DIR` to keep all configuration and state in a self-contained directory.
 
@@ -86,11 +86,11 @@ The compiled binary is written to `target/release/era` (or `target/release/era.e
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `era-manifest` | Binary (v12–v24, AES-GCM v22+) & JSON manifest parser/serializer, chunk verifier, Epic rolling hash, delta merger, path validator |
+| `era-manifest` | Binary (v12–v24, AES-GCM v22+) & JSON manifest parser/serializer, chunk verifier, Epic rolling hash, delta merger, path/symlink validator |
 | `era-api` | Async HTTP/2 client for Epic OAuth2, Assets v2, Bulk Catalog, Ownership Tokens, and Cloud Saves |
-| `era-store` | SQLite WAL state DB, chunk resume journal, TOML config, file-locked `0600` auth store, fuzzy game resolver |
-| `era-downloader` | Chunk-centric install planner, bounded-FD scatter-writer, multi-CDN downloader, parallel verifier, safe FS ops |
-| `era-cli` | `era` CLI binary (`clap`, `indicatif`, `tracing`, launcher, cloud save sync, maintenance) |
+| `era-store` | Versioned SQLite WAL state DB, chunk resume journal, TOML config, `0600` auth store, single-writer `OpsLock`, fuzzy game resolver |
+| `era-downloader` | Chunk-centric install planner, atomic `.era.tmp` scatter-writer, multi-CDN downloader, parallel verifier, symlink-safe FS ops |
+| `era-cli` | `era` CLI binary (`clap`, `indicatif`, `tracing`, launcher, modular cloud save sync/cleanup, maintenance) |
 
 ## Credits
 

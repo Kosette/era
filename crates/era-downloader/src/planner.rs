@@ -31,7 +31,6 @@ pub struct PlanOptions {
 
 #[derive(Debug, Clone)]
 pub struct LocalCopySlice {
-    pub src_path: PathBuf,
     pub src_offset: u64,
     pub dst_offset: u64,
     pub len: u32,
@@ -50,18 +49,11 @@ pub struct PlannedFile {
     pub id: usize,
     pub filename: String,
     pub rel_path: PathBuf,
-    pub target_path: PathBuf,
-    /// All writes land in `staging_path` (`<target>.era.tmp`) and atomically rename to
-    /// `target_path` once all slices finish, so existing files are never corrupted mid-write.
-    pub staging_path: PathBuf,
-    pub use_staging: bool,
     /// True when resuming an interrupted download whose pre-allocated `.era.tmp` staging
     /// file already contains verified chunks from the resume journal.
     pub resume_existing_staging: bool,
     pub file_size: u64,
     pub executable: bool,
-    pub read_only: bool,
-    pub sha_hash: [u8; 20],
     pub local_copies: Vec<LocalCopySlice>,
     /// Total number of slices (local copies + downloaded chunk slices) needed to finalize this file.
     pub total_slices: usize,
@@ -101,12 +93,6 @@ pub struct PlanSummary {
     pub files_removed: usize,
     pub chunks_to_download: usize,
     pub chunks_resumed: usize,
-}
-
-fn staging_path_for(target_path: &Path) -> PathBuf {
-    let mut os = target_path.as_os_str().to_os_string();
-    os.push(".era.tmp");
-    PathBuf::from(os)
 }
 
 fn staging_rel_path_for(rel_path: &Path) -> PathBuf {
@@ -264,13 +250,11 @@ pub fn build_install_plan(
             continue;
         }
 
-        let target_path = install_dir.join(&rel);
-        let staging_path = staging_path_for(&target_path);
         let staging_rel = staging_rel_path_for(&rel);
         let is_changed = comp.changed.contains(&fm.filename);
 
         // If a previous interrupted session of the same build already finished and atomically
-        // renamed this file to `target_path` (all its chunks are in the resume journal and
+        // renamed this file to its target path (all its chunks are in the resume journal and
         // no `.era.tmp` remains), skip redownloading it.
         if !opts.force
             && !is_changed
@@ -316,7 +300,6 @@ pub fn build_install_plan(
                         if old_cp_off <= ncp.offset && nend <= old_cp_end {
                             let src_offset = old_file_off + u64::from(ncp.offset - old_cp_off);
                             local_copies.push(LocalCopySlice {
-                                src_path: target_path.clone(),
                                 src_offset,
                                 dst_offset: ncp.file_offset,
                                 len: ncp.size,
@@ -360,14 +343,9 @@ pub fn build_install_plan(
             id: file_id,
             filename: fm.filename.clone(),
             rel_path: rel,
-            target_path,
-            staging_path,
-            use_staging: true,
             resume_existing_staging: false,
             file_size: fm.file_size,
             executable: fm.is_executable(),
-            read_only: fm.is_read_only(),
-            sha_hash: fm.sha_hash,
             local_copies,
             total_slices,
         });
