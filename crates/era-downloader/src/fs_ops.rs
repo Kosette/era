@@ -23,7 +23,10 @@ pub fn clear_readonly(path: &Path) {
                 perms.set_mode(perms.mode() | 0o200);
             }
             #[cfg(not(unix))]
+            #[allow(clippy::permissions_set_readonly_false)]
             {
+                // On Windows, `set_readonly(false)` only clears FILE_ATTRIBUTE_READONLY;
+                // Unix is handled safely above via `PermissionsExt::set_mode`.
                 perms.set_readonly(false);
             }
             let _ = fs::set_permissions(path, perms);
