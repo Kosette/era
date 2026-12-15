@@ -176,6 +176,9 @@ mod tests {
         assert_eq!(decoded.files[0].filename, "Data/文件.bin");
         assert!(decoded.files[0].is_executable());
         assert_eq!(decoded.files[0].sha256_hash, Some([0x44; 32]));
+        assert_eq!(decoded.total_install_size(), 1234);
+        assert_eq!(decoded.total_download_size(), 50000);
+        assert_eq!(decoded.install_tags(), vec!["core"]);
         assert_eq!(
             decoded
                 .custom_fields

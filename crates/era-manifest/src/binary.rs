@@ -469,7 +469,29 @@ impl Manifest {
 
     /// Total uncompressed size of all files in the manifest.
     pub fn total_install_size(&self) -> u64 {
-        self.files.iter().map(|f| f.file_size).sum()
+        self.files
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.file_size))
+    }
+
+    /// Total compressed download size across all chunks in the manifest.
+    pub fn total_download_size(&self) -> u64 {
+        self.chunks
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.file_size.max(0) as u64))
+    }
+
+    /// Sorted, deduplicated list of non-empty optional install tags present in this manifest.
+    pub fn install_tags(&self) -> Vec<String> {
+        let mut tags = std::collections::BTreeSet::new();
+        for f in &self.files {
+            for t in &f.install_tags {
+                if !t.is_empty() {
+                    tags.insert(t.as_str());
+                }
+            }
+        }
+        tags.into_iter().map(String::from).collect()
     }
 }
 

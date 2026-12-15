@@ -249,32 +249,14 @@ pub async fn cmd_info(ctx: &mut AppContext, args: InfoArgs) -> Result<()> {
     if maybe_path.is_file() {
         let raw = std::fs::read(maybe_path)?;
         let m = Manifest::parse(&raw)?;
+        let summary = manifest_summary_json(&m);
         if ctx.json_output {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "app_name": m.meta.app_name,
-                    "build_version": m.meta.build_version,
-                    "build_id": m.meta.effective_build_id(),
-                    "feature_level": m.meta.feature_level,
-                    "launch_exe": m.meta.launch_exe,
-                    "launch_command": m.meta.launch_command,
-                    "files": m.files.len(),
-                    "chunks": m.chunks.len(),
-                    "total_install_size": m.total_install_size(),
-                    "custom_fields": m.custom_fields,
-                }))?
-            );
+            println!("{}", serde_json::to_string_pretty(&summary)?);
         } else {
             println!("Manifest:      {}", maybe_path.display());
             println!("App Name:      {}", m.meta.app_name);
             println!("Version:       {}", m.meta.build_version);
-            println!("Build ID:      {}", m.meta.effective_build_id());
-            println!("Feature Level: {}", m.meta.feature_level);
-            println!("Launch Exe:    {}", m.meta.launch_exe);
-            println!("Files:         {}", m.files.len());
-            println!("Chunks:        {}", m.chunks.len());
-            println!("Install Size:  {}", format_bytes(m.total_install_size()));
+            print_manifest_summary(&m);
         }
         return Ok(());
     }
@@ -282,18 +264,67 @@ pub async fn cmd_info(ctx: &mut AppContext, args: InfoArgs) -> Result<()> {
     let app_name = ctx.resolve_app(&args.target)?;
     let platform = ctx.default_platform(args.platform.as_deref()).to_string();
     let mut lib_game = ctx.db.get_library_game(&app_name, &platform)?;
+    let mut client_opt = None;
     if lib_game.is_none() && !args.offline {
         let (client, _) = ctx.authenticated_client().await?;
         ctx.refresh_library(&client, &platform).await?;
         lib_game = ctx.db.get_library_game(&app_name, &platform)?;
+        client_opt = Some(client);
     }
     let installed = ctx.db.get_installed_game(&app_name)?;
+
+    // Resolve manifest for download/install size and metadata summary:
+    // - Online: fetch latest manifest for the target platform (falling back to local cache on error).
+    // - Offline: load local cached manifest if the game is installed (zero network calls).
+    let manifest = if !args.offline
+        && let Some(g) = &lib_game
+        && g.third_party_store.is_none()
+    {
+        let client = match client_opt {
+            Some(c) => Some(c),
+            None => match ctx.authenticated_client().await {
+                Ok((c, _)) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Skipping online manifest lookup (not authenticated)");
+                    None
+                }
+            },
+        };
+        if let Some(client) = client {
+            match fetch_decrypted_manifest(
+                &client,
+                &g.namespace,
+                &g.catalog_item_id,
+                &g.app_name,
+                &platform,
+                ctx.config.general.disable_https,
+            )
+            .await
+            {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    tracing::warn!(
+                        app = %g.app_name,
+                        %platform,
+                        error = %e,
+                        "Failed to fetch remote manifest; falling back to local cache if available"
+                    );
+                    load_cached_installed_manifest(ctx, installed.as_ref())?
+                }
+            }
+        } else {
+            load_cached_installed_manifest(ctx, installed.as_ref())?
+        }
+    } else {
+        load_cached_installed_manifest(ctx, installed.as_ref())?
+    };
 
     if ctx.json_output {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "library": lib_game,
+                "manifest": manifest.as_ref().map(manifest_summary_json),
                 "installed": installed,
             }))?
         );
@@ -308,6 +339,10 @@ pub async fn cmd_info(ctx: &mut AppContext, args: InfoArgs) -> Result<()> {
             println!("Offline OK:   {}", g.can_run_offline);
             println!("Cloud Saves:  {}", g.cloud_save_folder.is_some());
         }
+        if let Some(m) = &manifest {
+            println!("--- Manifest ---");
+            print_manifest_summary(m);
+        }
         if let Some(ig) = &installed {
             println!("--- Installed ---");
             println!("Install Path: {}", ig.install_path.display());
@@ -317,6 +352,71 @@ pub async fn cmd_info(ctx: &mut AppContext, args: InfoArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn manifest_summary_json(m: &Manifest) -> serde_json::Value {
+    serde_json::json!({
+        "app_name": m.meta.app_name,
+        "build_version": m.meta.build_version,
+        "build_id": m.meta.effective_build_id(),
+        "feature_level": m.meta.feature_level,
+        "launch_exe": m.meta.launch_exe,
+        "launch_command": m.meta.launch_command,
+        "files": m.files.len(),
+        "chunks": m.chunks.len(),
+        "download_size": m.total_download_size(),
+        "install_size": m.total_install_size(),
+        "total_install_size": m.total_install_size(),
+        "install_tags": m.install_tags(),
+        "custom_fields": m.custom_fields,
+    })
+}
+
+fn print_manifest_summary(m: &Manifest) {
+    println!("Build ID:      {}", m.meta.effective_build_id());
+    println!("Feature Level: {}", m.meta.feature_level);
+    println!("Launch Exe:    {}", m.meta.launch_exe);
+    println!("Files:         {}", m.files.len());
+    println!("Chunks:        {}", m.chunks.len());
+    println!("Download Size: {}", format_bytes(m.total_download_size()));
+    println!("Install Size:  {}", format_bytes(m.total_install_size()));
+    let tags = m.install_tags();
+    if !tags.is_empty() {
+        println!("Install Tags:  {}", tags.join(", "));
+    }
+}
+
+async fn fetch_decrypted_manifest(
+    client: &era_api::EpicClient,
+    namespace: &str,
+    catalog_item_id: &str,
+    app_name: &str,
+    platform: &str,
+    disable_https: bool,
+) -> Result<Manifest> {
+    let info = client
+        .get_manifest_download_info(namespace, catalog_item_id, app_name, platform, "Live")
+        .await?;
+    let raw = client.download_manifest_bytes(&info, disable_https).await?;
+    let mut m = Manifest::parse(&raw)?;
+    m.decrypt(&info.secrets)?;
+    Ok(m)
+}
+
+fn load_cached_installed_manifest(
+    ctx: &AppContext,
+    installed: Option<&era_store::InstalledGame>,
+) -> Result<Option<Manifest>> {
+    let Some(ig) = installed else {
+        return Ok(None);
+    };
+    if ig.manifest_file.is_empty() {
+        return Ok(None);
+    }
+    let Some(raw) = load_manifest_blob(&ctx.paths, &ig.manifest_file)? else {
+        return Ok(None);
+    };
+    Ok(Some(Manifest::parse(&raw)?))
 }
 
 pub async fn cmd_list_files(ctx: &mut AppContext, args: ListFilesArgs) -> Result<()> {

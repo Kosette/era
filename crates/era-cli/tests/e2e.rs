@@ -557,4 +557,37 @@ async fn cli_dry_run_is_non_mutating_and_verify_json_sets_exit_and_db() {
     let db = era_store::StateDb::open(&data_dir.join("state.db")).unwrap();
     let ig = db.get_installed_game("AuditApp").unwrap().unwrap();
     assert!(ig.needs_verification);
+    drop(db);
+
+    // 4. `era info <manifest_file> --json` and `era info AuditApp --offline --json` report sizes
+    let info_file = Command::new(era_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "info",
+            manifest_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(info_file.status.success());
+    let info_file_json: serde_json::Value = serde_json::from_slice(&info_file.stdout).unwrap();
+    assert_eq!(info_file_json["install_size"], 19);
+    assert!(info_file_json["download_size"].as_u64().unwrap() > 0);
+
+    let info_app = Command::new(era_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "info",
+            "AuditApp",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert!(info_app.status.success());
+    let info_app_json: serde_json::Value = serde_json::from_slice(&info_app.stdout).unwrap();
+    assert_eq!(info_app_json["manifest"]["install_size"], 19);
+    assert!(info_app_json["manifest"]["download_size"].as_u64().unwrap() > 0);
 }
