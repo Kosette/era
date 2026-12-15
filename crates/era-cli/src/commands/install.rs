@@ -10,7 +10,7 @@ use era_api::EpicClient;
 use era_downloader::{
     DiskMode, DownloadConfig, DownloadStats, DownloaderError, InstallPlan, PlanOptions,
     VerifyProgress, build_install_plan, check_free_space, execute_install_plan, move_directory,
-    uninstall_manifest_files, verify_manifest_files,
+    uninstall_manifest_files, verify_manifest_files_with_mode,
 };
 use era_manifest::{Manifest, sanitize_filename_component};
 use era_store::{
@@ -25,6 +25,17 @@ use crate::cli::{
     CliDiskMode, ImportArgs, InstallArgs, MoveArgs, RepairArgs, UninstallArgs, VerifyArgs,
 };
 use crate::context::{AppContext, format_bytes, require_installed};
+
+fn resolve_disk_mode(cli: Option<CliDiskMode>, cfg: DiskModeConfig) -> DiskMode {
+    match cli {
+        Some(CliDiskMode::Ssd) => DiskMode::Ssd,
+        Some(CliDiskMode::Hdd) => DiskMode::Hdd,
+        None => match cfg {
+            DiskModeConfig::Ssd => DiskMode::Ssd,
+            DiskModeConfig::Hdd => DiskMode::Hdd,
+        },
+    }
+}
 
 struct ResolvedInstallTarget {
     app_name: String,
@@ -91,6 +102,7 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
 
     let repair = args.repair || args.repair_and_update;
     let disable_https = args.no_https || ctx.config.general.disable_https;
+    let disk_mode = resolve_disk_mode(args.disk_mode, ctx.config.general.disk_mode);
 
     let target = resolve_install_target(ctx, &args).await?;
     let old_manifest = load_old_manifest(ctx, &args, target.installed.as_ref()).await?;
@@ -106,10 +118,10 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
 
     let install_dir = resolve_install_dir(ctx, &args, &target);
 
-    // In repair mode, run parallel SHA-1 verification first to rewrite only missing/corrupted files.
+    // In repair mode, run verification first to rewrite only missing/corrupted files.
     let only_files: Option<HashSet<String>> = if repair {
         println!("Verifying local files before repair...");
-        let report = run_verify_with_progress(&install_dir, &prepared.manifest)?;
+        let report = run_verify_with_progress(&install_dir, &prepared.manifest, disk_mode)?;
         if report.is_valid() {
             println!(
                 "All {} files verified OK. Nothing to repair.",
@@ -200,15 +212,6 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-
-    let disk_mode = match args.disk_mode {
-        Some(CliDiskMode::Ssd) => DiskMode::Ssd,
-        Some(CliDiskMode::Hdd) => DiskMode::Hdd,
-        None => match ctx.config.general.disk_mode {
-            DiskModeConfig::Ssd => DiskMode::Ssd,
-            DiskModeConfig::Hdd => DiskMode::Hdd,
-        },
-    };
 
     let dl_cfg = DownloadConfig {
         base_urls: prepared.base_urls.clone(),
@@ -737,7 +740,8 @@ pub fn cmd_verify(ctx: &mut AppContext, args: VerifyArgs) -> Result<()> {
         )
     })?;
 
-    let report = run_verify_with_progress(&ig.install_path, &manifest)?;
+    let disk_mode = resolve_disk_mode(args.disk_mode, ctx.config.general.disk_mode);
+    let report = run_verify_with_progress(&ig.install_path, &manifest, disk_mode)?;
     ctx.db
         .set_needs_verification(&app_name, !report.is_valid())?;
 
@@ -810,7 +814,8 @@ pub async fn cmd_import(ctx: &mut AppContext, args: ImportArgs) -> Result<()> {
 
     let mut needs_verification = args.skip_verify;
     if !args.skip_verify {
-        let report = run_verify_with_progress(&install_dir, &manifest)?;
+        let disk_mode = resolve_disk_mode(args.disk_mode, ctx.config.general.disk_mode);
+        let report = run_verify_with_progress(&install_dir, &manifest, disk_mode)?;
         if !report.is_valid() {
             warn!(
                 missing = report.missing_files.len(),
@@ -955,6 +960,7 @@ pub fn cmd_uninstall(ctx: &mut AppContext, args: UninstallArgs) -> Result<()> {
 fn run_verify_with_progress(
     install_dir: &Path,
     manifest: &Manifest,
+    disk_mode: DiskMode,
 ) -> Result<era_downloader::VerifyReport> {
     let total_bytes = manifest.total_install_size().max(1);
     let progress = Arc::new(VerifyProgress::default());
@@ -985,7 +991,7 @@ fn run_verify_with_progress(
         }
     });
 
-    let report = verify_manifest_files(install_dir, manifest, Some(progress))?;
+    let report = verify_manifest_files_with_mode(install_dir, manifest, Some(progress), disk_mode)?;
     stop.store(true, Ordering::Relaxed);
     let _ = ui_thread.join();
     pb.finish_and_clear();

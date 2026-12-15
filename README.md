@@ -6,13 +6,13 @@ A fast, lightweight, memory-safe CLI client for the Epic Games Store written in 
 
 - **Low-Memory Chunk Fan-Out Downloader & Storage-Aware I/O**: Indexes chunks with locality-aware scheduling (splitting distant repeated chunks to prevent Windows NTFS ValidDataLength zero-fill stalls, paired with a dedicated 16 MiB hot-chunk cache), preallocates target files via OS allocation APIs, and writes over a bounded open-file LRU pool (`~32–64 MiB` peak RAM). Supports SSD-optimized concurrent writes by default (`--disk-mode ssd`) and a sequential single-writer mode for mechanical HDDs (`--disk-mode hdd` or `disk_mode = "hdd"` in `config.toml`).
 - **HTTP/2 Async Concurrency & CDN Failover**: Built on `tokio` + `reqwest` (`rustls`, HTTP/2) with jittered exponential backoff and automatic mirror failover on transport errors, 5xx responses, or hash mismatches.
-- **Unified Atomic Staging, Delta Patching & Chunk-Level Resume**: Writes every file into an atomic `.era.tmp` staging file before committing (protecting existing files during overwrites and updates), coalesces adjacent reused chunks from local disk, and journals completed chunks in SQLite WAL (`state.db`) for crash-safe resumption.
+- **Unified Atomic Staging, Delta Patching & Chunk-Level Resume**: Writes every file into an atomic `.era.tmp` staging file before committing (protecting existing files during overwrites and updates), coalesces and monotonically interleaves locally reused chunks with newly downloaded chunks (avoiding forward VDL zero-fills and double passes during updates), and journals completed chunks in SQLite WAL (`state.db`) for crash-safe resumption.
 - **Cryptographic Integrity & Security Hardening**:
   - Supports binary (v12–v24, including v22+ AES-GCM encrypted manifests/chunks) and legacy JSON manifests.
   - Mandatory SHA-1 and rolling-hash verification on every chunk before writing to disk, with bounded decompression limits.
   - Strict path-traversal validation and symlink-containment enforcement across installations, verification, uninstall, launch, and cloud saves.
   - File-locked, `0600`-permissioned credential storage with `ZeroizeOnDrop` secret handling, plus a process-wide single-writer lock (`ops.lock`) to prevent concurrent mutating operations.
-- **Parallel Verification & Surgical Repair**: Multi-core SHA-1 file and symlink-target verification (`era verify`) powered by `rayon`, with targeted repair (`era repair`) that only re-downloads missing or corrupted files.
+- **Storage-Aware Verification & Surgical Repair**: Multi-core SHA-1 file and symlink-target verification (`era verify`, `era import`, and pre-repair scan) powered by `rayon` in SSD mode or sorted single-threaded sequential reads in HDD mode (`--disk-mode hdd`), with targeted repair (`era repair`) that only re-downloads missing or corrupted files.
 - **Game Launching**: Online launch with one-time exchange codes and `.ovt` ownership tokens, offline mode, Wine/Proton prefix configuration (`no_wine` for native/Linux runners), custom wrappers, pre-launch commands, and non-destructive `--dry-run` / `--json` inspection.
 - **Epic Cloud Saves**: List, back up, bidirectionally sync (timestamp-aware with `CloudIncludeList`/`CloudExcludeList` filtering and two-phase chunk-before-manifest uploads), and clean broken manifests or orphaned cloud chunks.
 - **Native Configuration & Maintenance**: Clean `config.toml` + versioned SQLite WAL state (`PRAGMA user_version`) under standard XDG/OS directories (or isolated via `--data-dir` / `ERA_DATA_DIR`), fuzzy game name/alias resolution, shell completions, and `era cleanup` storage maintenance.
@@ -38,9 +38,9 @@ era install <app>                  # Fresh install or chunk-reusing delta update
 era install <app> --disk-mode hdd  # Sequential single-writer mode for mechanical HDDs
 era install <app> --dry-run        # Preview download & disk space plan (supports --json)
 era install <app> --no-https       # Plaintext HTTP downloads (e.g. LanCache)
-era verify <app>                   # Parallel SHA-1 & symlink integrity verification
-era repair <app>                   # Re-download only missing or corrupted files
-era import <app> <dir>             # Register an existing local game installation
+era verify <app> [--disk-mode hdd] # SHA-1 & symlink integrity verification (parallel SSD / sequential HDD)
+era repair <app> [--disk-mode hdd] # Re-download only missing or corrupted files
+era import <app> <dir>             # Register an existing local game installation (supports --disk-mode)
 era move <app> <new_base_dir>      # Move an installation (supports cross-device copy)
 era uninstall <app>                # Safely remove manifest-tracked files
 

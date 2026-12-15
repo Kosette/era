@@ -264,6 +264,8 @@ async fn cli_full_lifecycle_install_verify_launch_move_repair_uninstall() {
             "--data-dir",
             data_dir.to_str().unwrap(),
             "verify",
+            "--disk-mode",
+            "hdd",
             "DemoApp",
         ])
         .output()

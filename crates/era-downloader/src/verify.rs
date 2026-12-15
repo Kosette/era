@@ -10,7 +10,12 @@ use era_manifest::{FileManifest, Manifest, validate_relative_path};
 use rayon::prelude::*;
 use sha1::{Digest, Sha1};
 
+use crate::engine::DiskMode;
 use crate::error::Result;
+
+const SSD_VERIFY_MAX_THREADS: usize = 8;
+const SSD_VERIFY_BUF_BYTES: usize = 256 * 1024;
+const HDD_VERIFY_BUF_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum FileVerifyStatus {
@@ -59,23 +64,67 @@ pub struct VerifyProgress {
     pub files_done: AtomicUsize,
 }
 
-/// Verifies every file in `manifest` under `install_dir` in parallel across all CPU cores.
+/// Verifies every file in `manifest` under `install_dir` using the default SSD profile.
 pub fn verify_manifest_files(
     install_dir: &Path,
     manifest: &Manifest,
     progress: Option<Arc<VerifyProgress>>,
 ) -> Result<VerifyReport> {
-    let entries: Vec<FileVerifyEntry> = manifest
-        .files
-        .par_iter()
-        .map(|fm| {
-            let entry = verify_single_file(install_dir, fm, progress.as_deref());
-            if let Some(p) = &progress {
-                p.files_done.fetch_add(1, Ordering::Relaxed);
+    verify_manifest_files_with_mode(install_dir, manifest, progress, DiskMode::Ssd)
+}
+
+/// Verifies every file in `manifest` under `install_dir` using the specified [`DiskMode`]:
+/// - [`DiskMode::Ssd`]: bounded multi-core parallel hashing (up to 8 threads, 256 KiB buffer).
+/// - [`DiskMode::Hdd`]: deterministic filename-sorted single-threaded sequential reads (1 MiB buffer)
+///   to avoid mechanical HDD seek thrashing.
+pub fn verify_manifest_files_with_mode(
+    install_dir: &Path,
+    manifest: &Manifest,
+    progress: Option<Arc<VerifyProgress>>,
+    disk_mode: DiskMode,
+) -> Result<VerifyReport> {
+    let entries: Vec<FileVerifyEntry> = match disk_mode {
+        DiskMode::Hdd => {
+            let mut sorted: Vec<&FileManifest> = manifest.files.iter().collect();
+            sorted.sort_by_cached_key(|fm| fm.filename.to_lowercase());
+            let mut buf = vec![0u8; HDD_VERIFY_BUF_BYTES];
+            sorted
+                .into_iter()
+                .map(|fm| {
+                    let entry = verify_single_file(install_dir, fm, progress.as_deref(), &mut buf);
+                    if let Some(p) = &progress {
+                        p.files_done.fetch_add(1, Ordering::Relaxed);
+                    }
+                    entry
+                })
+                .collect()
+        }
+        DiskMode::Ssd => {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(SSD_VERIFY_MAX_THREADS)
+                .min(manifest.files.len().max(1))
+                .max(1);
+            let run_one = |fm: &FileManifest| {
+                let mut buf = vec![0u8; SSD_VERIFY_BUF_BYTES];
+                let entry = verify_single_file(install_dir, fm, progress.as_deref(), &mut buf);
+                if let Some(p) = &progress {
+                    p.files_done.fetch_add(1, Ordering::Relaxed);
+                }
+                entry
+            };
+            if threads <= 1 {
+                manifest.files.iter().map(run_one).collect()
+            } else {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                pool.install(|| manifest.files.par_iter().map(run_one).collect())
             }
-            entry
-        })
-        .collect();
+        }
+    };
 
     let mut ok_files = 0usize;
     let mut missing_files = Vec::new();
@@ -114,6 +163,7 @@ fn verify_single_file(
     install_dir: &Path,
     fm: &FileManifest,
     progress: Option<&VerifyProgress>,
+    buf: &mut [u8],
 ) -> FileVerifyEntry {
     let rel = match validate_relative_path(&fm.filename) {
         Ok(p) => p,
@@ -254,9 +304,8 @@ fn verify_single_file(
     }
 
     let mut hasher = Sha1::new();
-    let mut buf = vec![0u8; 256 * 1024];
     loop {
-        match file.read(&mut buf) {
+        match file.read(buf) {
             Ok(0) => break,
             Ok(n) => {
                 hasher.update(&buf[..n]);

@@ -15,6 +15,7 @@ pub use fs_ops::{
 pub use planner::{InstallPlan, PlanOptions, PlanSummary, build_install_plan};
 pub use verify::{
     FileVerifyEntry, FileVerifyStatus, VerifyProgress, VerifyReport, verify_manifest_files,
+    verify_manifest_files_with_mode,
 };
 
 #[cfg(test)]
@@ -951,6 +952,257 @@ mod tests {
 
             let report = verify_manifest_files(&install_dir, &new_manifest, None).unwrap();
             assert!(report.is_valid(), "verify failed in {:?} mode", mode);
+        }
+    }
+
+    #[tokio::test]
+    async fn delta_update_interleaves_front_middle_tail_and_pure_local_reuse() {
+        let block = 32 * 1024usize;
+        let b1 = vec![0x10u8; block];
+        let b2 = vec![0x20u8; block];
+        let b3 = vec![0x30u8; block];
+        let b4 = vec![0x40u8; block];
+        let b_new_front = vec![0xAAu8; block];
+        let b_new_mid = vec![0xBBu8; block];
+
+        let c1 = Chunk::from_data(b1.clone(), true).unwrap();
+        let c2 = Chunk::from_data(b2.clone(), true).unwrap();
+        let c3 = Chunk::from_data(b3.clone(), true).unwrap();
+        let c4 = Chunk::from_data(b4.clone(), true).unwrap();
+        let c_nf = Chunk::from_data(b_new_front.clone(), true).unwrap();
+        let c_nm = Chunk::from_data(b_new_mid.clone(), true).unwrap();
+
+        let make_ci = |c: &Chunk| -> (ChunkInfo, Vec<u8>) {
+            let wire = c.serialize(true).unwrap();
+            (
+                ChunkInfo {
+                    guid: c.header.guid,
+                    rolling_hash: c.header.rolling_hash,
+                    sha_hash: c.header.sha_hash.unwrap(),
+                    group_num: c.header.guid.computed_group_num(),
+                    window_size: c.data.len() as u32,
+                    file_size: wire.len() as i64,
+                    secret_guid: None,
+                    window_size_compressed: 0,
+                    encryption_tag: None,
+                },
+                wire,
+            )
+        };
+
+        let (ci1, _) = make_ci(&c1);
+        let (ci2, _) = make_ci(&c2);
+        let (ci3, _) = make_ci(&c3);
+        let (ci4, _) = make_ci(&c4);
+        let (ci_nf, wire_nf) = make_ci(&c_nf);
+        let (ci_nm, wire_nm) = make_ci(&c_nm);
+
+        let concat = |parts: &[&[u8]]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for p in parts {
+                out.extend_from_slice(p);
+            }
+            out
+        };
+        let make_parts = |guids: &[era_manifest::Guid]| -> Vec<ChunkPart> {
+            guids
+                .iter()
+                .enumerate()
+                .map(|(i, &guid)| ChunkPart {
+                    guid,
+                    offset: 0,
+                    size: block as u32,
+                    file_offset: (i * block) as u64,
+                })
+                .collect()
+        };
+
+        // Old files:
+        // 1. a_front_changed.pak: [c1, c2, c3, c4] -> v2 becomes [c_nf, c2, c3, c4] (front new, tail reused!)
+        // 2. b_middle_changed.pak: [c1, c2, c3] -> v2 becomes [c1, c_nm, c3] (prefix reused, middle new, tail reused!)
+        // 3. c_pure_rearranged.pak: [c1, c2] -> v2 becomes [c2, c1] (0 downloads, pure local copy!)
+        let old_a = concat(&[&b1, &b2, &b3, &b4]);
+        let new_a = concat(&[&b_new_front, &b2, &b3, &b4]);
+        let old_b = concat(&[&b1, &b2, &b3]);
+        let new_b = concat(&[&b1, &b_new_mid, &b3]);
+        let old_c = concat(&[&b1, &b2]);
+        let new_c = concat(&[&b2, &b1]);
+
+        let mut old_m = Manifest::default();
+        old_m.meta.feature_level = 18;
+        old_m.chunks = vec![ci1.clone(), ci2.clone(), ci3.clone(), ci4.clone()];
+        old_m.files = vec![
+            FileManifest {
+                filename: "a_front_changed.pak".into(),
+                sha_hash: Sha1::digest(&old_a).into(),
+                file_size: old_a.len() as u64,
+                chunk_parts: make_parts(&[ci1.guid, ci2.guid, ci3.guid, ci4.guid]),
+                ..Default::default()
+            },
+            FileManifest {
+                filename: "b_middle_changed.pak".into(),
+                sha_hash: Sha1::digest(&old_b).into(),
+                file_size: old_b.len() as u64,
+                chunk_parts: make_parts(&[ci1.guid, ci2.guid, ci3.guid]),
+                ..Default::default()
+            },
+            FileManifest {
+                filename: "c_pure_rearranged.pak".into(),
+                sha_hash: Sha1::digest(&old_c).into(),
+                file_size: old_c.len() as u64,
+                chunk_parts: make_parts(&[ci1.guid, ci2.guid]),
+                ..Default::default()
+            },
+        ];
+
+        let mut new_m = Manifest::default();
+        new_m.meta.feature_level = 18;
+        new_m.chunks = vec![
+            ci1.clone(),
+            ci2.clone(),
+            ci3.clone(),
+            ci4.clone(),
+            ci_nf.clone(),
+            ci_nm.clone(),
+        ];
+        new_m.files = vec![
+            FileManifest {
+                filename: "a_front_changed.pak".into(),
+                sha_hash: Sha1::digest(&new_a).into(),
+                file_size: new_a.len() as u64,
+                chunk_parts: make_parts(&[ci_nf.guid, ci2.guid, ci3.guid, ci4.guid]),
+                ..Default::default()
+            },
+            FileManifest {
+                filename: "b_middle_changed.pak".into(),
+                sha_hash: Sha1::digest(&new_b).into(),
+                file_size: new_b.len() as u64,
+                chunk_parts: make_parts(&[ci1.guid, ci_nm.guid, ci3.guid]),
+                ..Default::default()
+            },
+            FileManifest {
+                filename: "c_pure_rearranged.pak".into(),
+                sha_hash: Sha1::digest(&new_c).into(),
+                file_size: new_c.len() as u64,
+                chunk_parts: make_parts(&[ci2.guid, ci1.guid]),
+                ..Default::default()
+            },
+        ];
+
+        let mut blobs = HashMap::new();
+        blobs.insert(ci_nf.cdn_path(18), wire_nf);
+        blobs.insert(ci_nm.cdn_path(18), wire_nm);
+        let cdn = start_cdn(Arc::new(MockCdn {
+            blobs,
+            flaky_path: None,
+            flaky_hits: AtomicUsize::new(0),
+        }))
+        .await;
+
+        let expected_reused = (3 + 2 + 2) * block as u64;
+
+        for mode in [DiskMode::Ssd, DiskMode::Hdd] {
+            let tmp = TempDir::new().unwrap();
+            let install_dir = tmp.path().join("game");
+            std::fs::create_dir_all(&install_dir).unwrap();
+            std::fs::write(install_dir.join("a_front_changed.pak"), &old_a).unwrap();
+            std::fs::write(install_dir.join("b_middle_changed.pak"), &old_b).unwrap();
+            std::fs::write(install_dir.join("c_pure_rearranged.pak"), &old_c).unwrap();
+
+            let plan =
+                build_install_plan(&install_dir, &new_m, Some(&old_m), &PlanOptions::default())
+                    .unwrap();
+            assert_eq!(plan.summary.reuse_size, expected_reused);
+            assert_eq!(plan.summary.chunks_to_download, 2);
+
+            let stats = Arc::new(DownloadStats::default());
+            let (_ct, cr) = watch::channel(false);
+            execute_install_plan(
+                plan,
+                DownloadConfig {
+                    base_urls: vec![cdn.clone()],
+                    disk_mode: mode,
+                    ..Default::default()
+                },
+                Arc::clone(&stats),
+                None,
+                cr,
+            )
+            .await
+            .unwrap();
+
+            let snap = stats.snapshot();
+            assert_eq!(snap.bytes_reused, expected_reused);
+            assert_eq!(snap.files_completed, 3);
+            assert!(!install_dir.join("a_front_changed.pak.era.tmp").exists());
+            assert!(!install_dir.join("b_middle_changed.pak.era.tmp").exists());
+            assert!(!install_dir.join("c_pure_rearranged.pak.era.tmp").exists());
+
+            let report = verify_manifest_files_with_mode(&install_dir, &new_m, None, mode).unwrap();
+            assert!(
+                report.is_valid(),
+                "delta verify failed in {:?} mode: {:?}",
+                mode,
+                report
+            );
+        }
+    }
+
+    #[test]
+    fn verify_manifest_files_with_mode_matches_in_ssd_and_hdd_modes() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("game");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ok_bytes = vec![0x77u8; 64 * 1024];
+        std::fs::write(dir.join("ok.bin"), &ok_bytes).unwrap();
+        std::fs::write(dir.join("bad_hash.bin"), b"corrupted").unwrap();
+        std::fs::write(dir.join("bad_size.bin"), b"short").unwrap();
+
+        let mut manifest = Manifest::default();
+        manifest.files.push(FileManifest {
+            filename: "ok.bin".into(),
+            sha_hash: Sha1::digest(&ok_bytes).into(),
+            file_size: ok_bytes.len() as u64,
+            ..Default::default()
+        });
+        manifest.files.push(FileManifest {
+            filename: "missing.bin".into(),
+            sha_hash: Sha1::digest(b"nope").into(),
+            file_size: 4,
+            ..Default::default()
+        });
+        manifest.files.push(FileManifest {
+            filename: "bad_hash.bin".into(),
+            sha_hash: Sha1::digest(b"expected!").into(),
+            file_size: 9,
+            ..Default::default()
+        });
+        manifest.files.push(FileManifest {
+            filename: "bad_size.bin".into(),
+            sha_hash: Sha1::digest(b"longer_expected").into(),
+            file_size: 15,
+            ..Default::default()
+        });
+
+        for mode in [DiskMode::Ssd, DiskMode::Hdd] {
+            let progress = Arc::new(VerifyProgress::default());
+            let rep =
+                verify_manifest_files_with_mode(&dir, &manifest, Some(Arc::clone(&progress)), mode)
+                    .unwrap();
+            assert!(!rep.is_valid());
+            assert_eq!(rep.total_files, 4);
+            assert_eq!(rep.ok_files, 1);
+            assert_eq!(rep.missing_files, vec!["missing.bin"]);
+            let mut corrupted = rep.corrupted_files.clone();
+            corrupted.sort();
+            assert_eq!(corrupted, vec!["bad_hash.bin", "bad_size.bin"]);
+            assert_eq!(rep.bytes_verified, ok_bytes.len() as u64);
+            assert_eq!(progress.files_done.load(Ordering::Relaxed), 4);
+            assert_eq!(
+                progress.bytes_hashed.load(Ordering::Relaxed),
+                ok_bytes.len() as u64 + 9
+            );
         }
     }
 }

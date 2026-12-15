@@ -4,6 +4,7 @@
 //! LRU cache so multiple worker threads can scatter-write non-overlapping slices concurrently
 //! while keeping open file descriptors strictly bounded (default 64).
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -22,11 +23,23 @@ use crate::fs_ops::{
 };
 use crate::planner::{LocalCopySlice, PlannedFile, WriteSlice};
 
+/// Byte counts written by a single [`ScatterWriter::write_chunk_slices`] call.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WriteChunkOutcome {
+    /// Bytes written from the downloaded chunk payload.
+    pub chunk_bytes: u64,
+    /// Bytes copied locally from the existing file while advancing VDL ahead of or after the chunk.
+    pub reused_bytes: u64,
+}
+
 struct FileSlot {
     plan: PlannedFile,
     initialized: AtomicBool,
     init_lock: Mutex<()>,
-    remaining_slices: AtomicUsize,
+    has_pending_local_copies: AtomicBool,
+    pending_local_copies: Mutex<VecDeque<LocalCopySlice>>,
+    remaining_download_slices: AtomicUsize,
+    finalized: AtomicBool,
 }
 
 pub struct ScatterWriter {
@@ -41,13 +54,18 @@ impl ScatterWriter {
         let cap = NonZeroUsize::new(max_open_files.max(4)).unwrap();
         let slots = files
             .into_iter()
-            .map(|plan| {
-                let rem = plan.total_slices;
+            .map(|mut plan| {
+                let local_copies = std::mem::take(&mut plan.local_copies);
+                let has_local = !local_copies.is_empty();
+                let rem_downloads = plan.total_slices.saturating_sub(local_copies.len());
                 FileSlot {
                     plan,
                     initialized: AtomicBool::new(false),
                     init_lock: Mutex::new(()),
-                    remaining_slices: AtomicUsize::new(rem),
+                    has_pending_local_copies: AtomicBool::new(has_local),
+                    pending_local_copies: Mutex::new(VecDeque::from(local_copies)),
+                    remaining_download_slices: AtomicUsize::new(rem_downloads),
+                    finalized: AtomicBool::new(false),
                 }
             })
             .collect();
@@ -64,64 +82,107 @@ impl ScatterWriter {
         self.files_completed.load(Ordering::Relaxed)
     }
 
-    /// Finalizes any files that had 0 remaining slices (e.g., fully resumed or 0-slice).
+    /// Finalizes any files that have 0 remaining download slices and no pending local copies
+    /// (e.g., fully resumed files).
     pub fn finalize_already_complete(&self) -> Result<()> {
         for (id, slot) in self.slots.iter().enumerate() {
-            if slot.remaining_slices.load(Ordering::Acquire) == 0 {
+            if slot.remaining_download_slices.load(Ordering::Acquire) == 0
+                && !slot.has_pending_local_copies.load(Ordering::Acquire)
+            {
                 self.finalize_file(id)?;
             }
         }
         Ok(())
     }
 
-    /// Copies all locally reusable chunk slices from existing files into their staging files.
-    /// Returns total bytes copied from disk.
+    /// Copies all locally reusable chunk slices for a file with no remaining download slices,
+    /// finalizing and atomically replacing the target file immediately upon completion.
     pub fn execute_local_copies(&self, file_id: usize) -> Result<u64> {
+        let copied = self.drain_local_copies_before(file_id, None)?;
         let slot = &self.slots[file_id];
-        if slot.plan.local_copies.is_empty() {
+        if slot.remaining_download_slices.load(Ordering::Acquire) == 0
+            && !slot.has_pending_local_copies.load(Ordering::Acquire)
+        {
+            self.finalize_file(file_id)?;
+        }
+        Ok(copied)
+    }
+
+    /// Copies pending local slices for `file_id` whose `dst_offset < up_to_offset`
+    /// (or all remaining local slices when `up_to_offset` is `None`), strictly in
+    /// ascending destination-offset order so Windows NTFS VDL advances monotonically.
+    fn drain_local_copies_before(&self, file_id: usize, up_to_offset: Option<u64>) -> Result<u64> {
+        let slot = &self.slots[file_id];
+        if !slot.has_pending_local_copies.load(Ordering::Acquire) {
             return Ok(0);
         }
-        let dst = self.get_or_open(file_id)?;
-        let mut total_copied = 0u64;
-        let mut buf = Vec::new();
 
+        let mut queue = slot
+            .pending_local_copies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let should_drain = match (queue.front(), up_to_offset) {
+            (None, _) => {
+                slot.has_pending_local_copies
+                    .store(false, Ordering::Release);
+                return Ok(0);
+            }
+            (Some(front), Some(limit)) => front.dst_offset < limit,
+            (Some(_), None) => true,
+        };
+        if !should_drain {
+            return Ok(0);
+        }
+
+        let dst = self.get_or_open(file_id)?;
         // Validate source file stays strictly within `install_dir` and is not a symlink.
         let safe_src =
             check_existing_path_contained(&self.install_dir, &slot.plan.rel_path, false)?;
         let src = open_existing_regular_file(&safe_src)?;
 
-        for LocalCopySlice {
-            src_offset,
-            dst_offset,
-            len,
-        } in &slot.plan.local_copies
-        {
-            let n = *len as usize;
-            buf.resize(n, 0);
-            read_exact_at(&src, &mut buf, *src_offset)?;
-            write_all_at(&dst, &buf, *dst_offset)?;
-            total_copied += u64::from(*len);
+        let mut total_copied = 0u64;
+        let mut buf = Vec::new();
 
-            if slot.remaining_slices.fetch_sub(1, Ordering::AcqRel) == 1 {
-                drop(dst);
-                drop(src);
-                self.finalize_file(file_id)?;
-                return Ok(total_copied);
+        while let Some(front) = queue.front() {
+            if let Some(limit) = up_to_offset
+                && front.dst_offset >= limit
+            {
+                break;
             }
+            let LocalCopySlice {
+                src_offset,
+                dst_offset,
+                len,
+            } = queue.pop_front().expect("front was Some");
+
+            let n = len as usize;
+            buf.resize(n, 0);
+            read_exact_at(&src, &mut buf, src_offset)?;
+            write_all_at(&dst, &buf, dst_offset)?;
+            total_copied += u64::from(len);
+        }
+
+        if queue.is_empty() {
+            slot.has_pending_local_copies
+                .store(false, Ordering::Release);
         }
 
         Ok(total_copied)
     }
 
     /// Scatter-writes every slice referencing `chunk_data` directly to its target file offsets.
-    /// Returns total bytes written.
+    ///
+    /// For delta-updated files with pending local copies, advances any preceding local copies
+    /// before writing `ws.file_offset` and flushes any remaining tail copies when the file's
+    /// final download slice completes, avoiding forward VDL zero-fill gaps and double passes.
     pub fn write_chunk_slices(
         &self,
         chunk_guid: &str,
         chunk_data: &[u8],
         slices: &[WriteSlice],
-    ) -> Result<u64> {
-        let mut total_written = 0u64;
+    ) -> Result<WriteChunkOutcome> {
+        let mut outcome = WriteChunkOutcome::default();
 
         for ws in slices {
             let start = ws.chunk_offset as usize;
@@ -142,18 +203,28 @@ impl ScatterWriter {
                 });
             }
 
+            // Advance any preceding locally reused slices before writing at `ws.file_offset`.
+            outcome.reused_bytes +=
+                self.drain_local_copies_before(ws.file_id, Some(ws.file_offset))?;
+
             let file = self.get_or_open(ws.file_id)?;
             write_all_at(&file, &chunk_data[start..end], ws.file_offset)?;
             drop(file);
-            total_written += u64::from(ws.len);
+            outcome.chunk_bytes += u64::from(ws.len);
 
             let slot = &self.slots[ws.file_id];
-            if slot.remaining_slices.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if slot
+                .remaining_download_slices
+                .fetch_sub(1, Ordering::AcqRel)
+                == 1
+            {
+                // Final downloaded slice for this file: flush any trailing local copies, then finalize.
+                outcome.reused_bytes += self.drain_local_copies_before(ws.file_id, None)?;
                 self.finalize_file(ws.file_id)?;
             }
         }
 
-        Ok(total_written)
+        Ok(outcome)
     }
 
     fn resolve_safe_staging(&self, plan: &PlannedFile) -> Result<(PathBuf, PathBuf)> {
@@ -227,6 +298,10 @@ impl ScatterWriter {
     }
 
     fn finalize_file(&self, file_id: usize) -> Result<()> {
+        if self.slots[file_id].finalized.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+
         // Evict open handle from LRU cache before chmod/rename (crucial on Windows & clean on Unix).
         {
             let mut cache = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());

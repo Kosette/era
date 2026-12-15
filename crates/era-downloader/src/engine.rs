@@ -209,10 +209,14 @@ pub async fn execute_install_plan(
         .store(plan.summary.chunks_to_download, Ordering::Relaxed);
     stats.files_total.store(plan.files.len(), Ordering::Relaxed);
 
-    let files_with_local_copies: Vec<usize> = plan
+    // Pure local-copy files (0 download slices needed, e.g. locally rearranged files) can be
+    // completed and finalized immediately. Mixed files (local copies + downloaded slices)
+    // interleave their local copies monotonically inside `ScatterWriter::write_chunk_slices`
+    // to prevent forward NTFS VDL zero-fill gaps and double disk passes.
+    let pure_local_copy_files: Vec<usize> = plan
         .files
         .iter()
-        .filter(|f| !f.local_copies.is_empty())
+        .filter(|f| !f.local_copies.is_empty() && f.total_slices == f.local_copies.len())
         .map(|f| f.id)
         .collect();
 
@@ -226,10 +230,10 @@ pub async fn execute_install_plan(
         .files_completed
         .store(writer.files_completed(), Ordering::Relaxed);
 
-    // 1. Copy locally reusable chunks first so staging files are populated cleanly before rename.
+    // 1. Copy pure local-reuse files first so they finalize immediately.
     //    HDD mode executes strictly sequentially (1 file at a time); SSD mode uses a bounded
     //    low-concurrency pool (max 4 threads) to saturate NVMe without filesystem lock contention.
-    if !files_with_local_copies.is_empty() {
+    if !pure_local_copy_files.is_empty() {
         let w = Arc::clone(&writer);
         let st = Arc::clone(&stats);
         let disk_mode = config.disk_mode;
@@ -245,7 +249,7 @@ pub async fn execute_install_plan(
 
             match disk_mode {
                 DiskMode::Hdd => {
-                    for fid in files_with_local_copies {
+                    for fid in pure_local_copy_files {
                         copy_one(fid)?;
                     }
                     Ok(())
@@ -255,10 +259,10 @@ pub async fn execute_install_plan(
                         .map(|n| n.get())
                         .unwrap_or(2)
                         .min(SSD_LOCAL_COPY_MAX_THREADS)
-                        .min(files_with_local_copies.len())
+                        .min(pure_local_copy_files.len())
                         .max(1);
                     if threads <= 1 {
-                        for fid in files_with_local_copies {
+                        for fid in pure_local_copy_files {
                             copy_one(fid)?;
                         }
                         Ok(())
@@ -269,7 +273,7 @@ pub async fn execute_install_plan(
                             .build()
                             .map_err(|e| std::io::Error::other(e.to_string()))?;
                         pool.install(|| {
-                            files_with_local_copies
+                            pure_local_copy_files
                                 .par_iter()
                                 .try_for_each(|&fid| copy_one(fid))
                         })
@@ -572,7 +576,7 @@ async fn write_prepared_chunk_async(
     let decomp_len = prepared.decomp_len;
 
     let guid_for_write = guid_str.clone();
-    let written = tokio::task::spawn_blocking(move || -> Result<u64> {
+    let outcome = tokio::task::spawn_blocking(move || {
         writer.write_chunk_slices(&guid_for_write, &data, &targets)
     })
     .await
@@ -588,9 +592,15 @@ async fn write_prepared_chunk_async(
             .bytes_decompressed
             .fetch_add(decomp_len, Ordering::Relaxed);
     }
-    ctx.stats
-        .bytes_written
-        .fetch_add(written, Ordering::Relaxed);
+    if outcome.reused_bytes > 0 {
+        ctx.stats
+            .bytes_reused
+            .fetch_add(outcome.reused_bytes, Ordering::Relaxed);
+    }
+    ctx.stats.bytes_written.fetch_add(
+        outcome.chunk_bytes + outcome.reused_bytes,
+        Ordering::Relaxed,
+    );
     ctx.stats
         .files_completed
         .store(ctx.writer.files_completed(), Ordering::Relaxed);

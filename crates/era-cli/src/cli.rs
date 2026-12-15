@@ -331,6 +331,10 @@ pub struct RepairArgs {
 pub struct VerifyArgs {
     /// Installed app name, alias, or title
     pub app: String,
+
+    /// Disk I/O scheduling profile (ssd = multi-core parallel verify, hdd = sequential single-threaded)
+    #[arg(long, value_enum)]
+    pub disk_mode: Option<CliDiskMode>,
 }
 
 #[derive(Debug, Args)]
@@ -348,6 +352,10 @@ pub struct ImportArgs {
     /// Skip full SHA-1 verification during import
     #[arg(long)]
     pub skip_verify: bool,
+
+    /// Disk I/O scheduling profile for verification (ssd = parallel, hdd = sequential)
+    #[arg(long, value_enum)]
+    pub disk_mode: Option<CliDiskMode>,
 }
 
 #[derive(Debug, Args)]
