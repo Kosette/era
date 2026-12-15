@@ -14,6 +14,7 @@ use era_manifest::{
 use tracing::debug;
 
 use crate::error::{DownloaderError, Result};
+use crate::fs_ops::check_existing_path_contained;
 
 #[derive(Debug, Clone, Default)]
 pub struct PlanOptions {
@@ -50,10 +51,13 @@ pub struct PlannedFile {
     pub filename: String,
     pub rel_path: PathBuf,
     pub target_path: PathBuf,
-    /// If `use_staging` is true (updating/patching an existing file), writes go to
-    /// `staging_path` and atomically rename to `target_path` once all slices land.
+    /// All writes land in `staging_path` (`<target>.era.tmp`) and atomically rename to
+    /// `target_path` once all slices finish, so existing files are never corrupted mid-write.
     pub staging_path: PathBuf,
     pub use_staging: bool,
+    /// True when resuming an interrupted download whose pre-allocated `.era.tmp` staging
+    /// file already contains verified chunks from the resume journal.
+    pub resume_existing_staging: bool,
     pub file_size: u64,
     pub executable: bool,
     pub read_only: bool,
@@ -72,10 +76,14 @@ pub struct PlannedChunk {
 
 #[derive(Debug, Clone)]
 pub struct InstallPlan {
+    pub install_dir: PathBuf,
     pub files: Vec<PlannedFile>,
     pub chunks: Vec<PlannedChunk>,
+    /// Relative paths (under `install_dir`) for 0-byte files.
     pub empty_files: Vec<PathBuf>,
+    /// `(rel_link_path, rel_target_path)` pairs under `install_dir`.
     pub symlinks: Vec<(PathBuf, PathBuf)>,
+    /// Relative paths (under `install_dir`) to remove.
     pub files_to_delete: Vec<PathBuf>,
     pub summary: PlanSummary,
 }
@@ -93,6 +101,30 @@ pub struct PlanSummary {
     pub files_removed: usize,
     pub chunks_to_download: usize,
     pub chunks_resumed: usize,
+}
+
+fn staging_path_for(target_path: &Path) -> PathBuf {
+    let mut os = target_path.as_os_str().to_os_string();
+    os.push(".era.tmp");
+    PathBuf::from(os)
+}
+
+fn staging_rel_path_for(rel_path: &Path) -> PathBuf {
+    let mut os = rel_path.as_os_str().to_os_string();
+    os.push(".era.tmp");
+    PathBuf::from(os)
+}
+
+/// Returns the byte length of `rel` under `install_dir` ONLY if it is a regular,
+/// non-symlink file contained within `install_dir` (no symlink ancestor directories).
+fn regular_file_len_contained(install_dir: &Path, rel: &Path) -> Result<Option<u64>> {
+    let full = check_existing_path_contained(install_dir, rel, false)?;
+    match std::fs::symlink_metadata(&full) {
+        Ok(m) if m.file_type().is_file() => Ok(Some(m.len())),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub fn build_install_plan(
@@ -128,13 +160,13 @@ pub fn build_install_plan(
                 continue;
             }
             let rel = validate_relative_path(&fm.filename)?;
-            let full = install_dir.join(&rel);
             let exists_ok = if fm.is_symlink() {
-                full.symlink_metadata().is_ok()
-            } else {
-                std::fs::metadata(&full)
-                    .map(|m| m.len() == fm.file_size)
+                let full = check_existing_path_contained(install_dir, &rel, true)?;
+                full.symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false)
+            } else {
+                regular_file_len_contained(install_dir, &rel)? == Some(fm.file_size)
             };
             if !exists_ok {
                 missing.push(fm.filename.clone());
@@ -169,7 +201,7 @@ pub fn build_install_plan(
             if !tag_match {
                 skip = true;
                 if let Ok(rel) = validate_relative_path(&fm.filename) {
-                    extra_deletes.push(install_dir.join(rel));
+                    extra_deletes.push(rel);
                 }
             }
         }
@@ -202,6 +234,7 @@ pub fn build_install_plan(
     let mut chunk_slices: HashMap<Guid, Vec<WriteSlice>> = HashMap::new();
     let mut chunk_order: Vec<Guid> = Vec::new();
     let mut chunk_seen: HashSet<Guid> = HashSet::new();
+    let mut resumed_finalized_chunks: HashSet<Guid> = HashSet::new();
 
     // Sort files deterministically for predictable I/O locality.
     let mut sorted_files: Vec<&era_manifest::FileManifest> = new_manifest.files.iter().collect();
@@ -212,24 +245,48 @@ pub fn build_install_plan(
         let rel = validate_relative_path(&fm.filename)?;
         if fm.is_symlink() {
             let target = validate_symlink_target(&rel, &fm.symlink_target)?;
+            let _ = check_existing_path_contained(install_dir, &rel, true)?;
             if !comp.unchanged.contains(&fm.filename) {
-                symlinks.push((install_dir.join(&rel), target));
+                symlinks.push((rel, target));
             }
             continue;
         }
+
+        // Reject symlinked ancestor directories upfront for all regular files.
+        let _ = check_existing_path_contained(install_dir, &rel, true)?;
 
         if comp.unchanged.contains(&fm.filename) {
             continue;
         }
 
-        let target_path = install_dir.join(&rel);
         if fm.chunk_parts.is_empty() || fm.file_size == 0 {
-            empty_files.push(target_path);
+            empty_files.push(rel);
             continue;
         }
 
+        let target_path = install_dir.join(&rel);
+        let staging_path = staging_path_for(&target_path);
+        let staging_rel = staging_rel_path_for(&rel);
         let is_changed = comp.changed.contains(&fm.filename);
-        let old_exists = target_path.exists();
+
+        // If a previous interrupted session of the same build already finished and atomically
+        // renamed this file to `target_path` (all its chunks are in the resume journal and
+        // no `.era.tmp` remains), skip redownloading it.
+        if !opts.force
+            && !is_changed
+            && !opts.resumed_chunks.is_empty()
+            && regular_file_len_contained(install_dir, &staging_rel)?.is_none()
+            && regular_file_len_contained(install_dir, &rel)? == Some(fm.file_size)
+            && fm
+                .chunk_parts
+                .iter()
+                .all(|cp| opts.resumed_chunks.contains(&cp.guid.to_dashed_lower()))
+        {
+            for cp in &fm.chunk_parts {
+                resumed_finalized_chunks.insert(cp.guid);
+            }
+            continue;
+        }
 
         // Check local chunk reuse from existing file when patching a changed file.
         let mut local_copies: Vec<LocalCopySlice> = Vec::new();
@@ -239,8 +296,8 @@ pub fn build_install_plan(
             && !opts.disable_patching
             && let Some(old_map) = &old_file_map
             && let Some(old_fm) = old_map.get(fm.filename.as_str())
-            && std::fs::metadata(&target_path)
-                .map(|m| m.len() >= old_fm.file_size)
+            && regular_file_len_contained(install_dir, &rel)?
+                .map(|len| len >= old_fm.file_size)
                 .unwrap_or(false)
         {
             let mut old_by_guid: HashMap<Guid, Vec<(u64, u32, u32)>> = HashMap::new();
@@ -272,17 +329,6 @@ pub fn build_install_plan(
                 }
             }
         }
-
-        // Use atomic staging file whenever replacing an existing file on disk (or patching),
-        // so an interrupted update never corrupts an already-installed file!
-        let use_staging = is_changed || !local_copies.is_empty() || (opts.force && old_exists);
-        let staging_path = if use_staging {
-            let mut os = target_path.as_os_str().to_os_string();
-            os.push(".era.tmp");
-            PathBuf::from(os)
-        } else {
-            target_path.clone()
-        };
 
         let file_id = planned_files.len();
         let mut download_slices_for_file = 0usize;
@@ -316,7 +362,8 @@ pub fn build_install_plan(
             rel_path: rel,
             target_path,
             staging_path,
-            use_staging,
+            use_staging: true,
+            resume_existing_staging: false,
             file_size: fm.file_size,
             executable: fm.is_executable(),
             read_only: fm.is_read_only(),
@@ -326,10 +373,20 @@ pub fn build_install_plan(
         });
     }
 
-    // Filter out chunks that are safely resumable from the SQLite resume journal:
-    // A chunk is ONLY skipped if every PlannedFile it targets:
-    // 1. Is NOT using staging (fresh install in-place write), AND
-    // 2. Already exists on disk with exact expected `file_size`.
+    // Filter out chunks safely resumable from the SQLite resume journal:
+    // A chunk is skipped ONLY if every target PlannedFile has no local_copies and already has
+    // an intact, non-symlink `.era.tmp` staging file of exact expected `file_size`.
+    let staging_intact: Vec<bool> = planned_files
+        .iter()
+        .map(|pf| {
+            if opts.force || !pf.local_copies.is_empty() {
+                return Ok(false);
+            }
+            let staging_rel = staging_rel_path_for(&pf.rel_path);
+            Ok(regular_file_len_contained(install_dir, &staging_rel)? == Some(pf.file_size))
+        })
+        .collect::<Result<Vec<bool>>>()?;
+
     let mut chunks: Vec<PlannedChunk> = Vec::with_capacity(chunk_order.len());
     for guid in chunk_order {
         let targets = chunk_slices.remove(&guid).unwrap_or_default();
@@ -337,19 +394,14 @@ pub fn build_install_plan(
 
         let can_skip = !opts.force
             && opts.resumed_chunks.contains(&guid_str)
-            && targets.iter().all(|ws| {
-                let pf = &planned_files[ws.file_id];
-                !pf.use_staging
-                    && std::fs::metadata(&pf.target_path)
-                        .map(|m| m.len() == pf.file_size)
-                        .unwrap_or(false)
-            });
+            && targets.iter().all(|ws| staging_intact[ws.file_id]);
 
         if can_skip {
             summary.chunks_resumed += 1;
             for ws in &targets {
                 planned_files[ws.file_id].total_slices =
                     planned_files[ws.file_id].total_slices.saturating_sub(1);
+                planned_files[ws.file_id].resume_existing_staging = true;
             }
             continue;
         }
@@ -365,18 +417,18 @@ pub fn build_install_plan(
         });
     }
 
-    // In concurrent scatter-write mode, all staged/new files may exist on disk simultaneously
-    // before old files are replaced. Account for already-allocated bytes on resumed in-place files.
+    for g in resumed_finalized_chunks {
+        if !chunk_seen.contains(&g) {
+            summary.chunks_resumed += 1;
+        }
+    }
+
+    // In concurrent scatter-write mode, all staged files may exist on disk simultaneously
+    // before old files are replaced. Resumed `.era.tmp` files already occupy their bytes.
     let mut concurrent_peak_bytes = 0u64;
     for pf in &planned_files {
-        if pf.use_staging {
+        if !pf.resume_existing_staging {
             concurrent_peak_bytes = concurrent_peak_bytes.saturating_add(pf.file_size);
-        } else {
-            let existing = std::fs::metadata(&pf.target_path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            concurrent_peak_bytes =
-                concurrent_peak_bytes.saturating_add(pf.file_size.saturating_sub(existing));
         }
     }
 
@@ -386,7 +438,7 @@ pub fn build_install_plan(
     let mut files_to_delete: Vec<PathBuf> = Vec::new();
     for rem in &comp.removed {
         if let Ok(rel) = validate_relative_path(rem) {
-            files_to_delete.push(install_dir.join(rel));
+            files_to_delete.push(rel);
         }
     }
     files_to_delete.extend(extra_deletes);
@@ -401,6 +453,7 @@ pub fn build_install_plan(
     );
 
     Ok(InstallPlan {
+        install_dir: install_dir.to_path_buf(),
         files: planned_files,
         chunks,
         empty_files,

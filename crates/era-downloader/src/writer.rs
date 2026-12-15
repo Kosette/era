@@ -6,14 +6,17 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use era_manifest::ManifestError;
 use lru::LruCache;
 
 use crate::error::{DownloaderError, Result};
-use crate::fs_ops::clear_readonly;
+use crate::fs_ops::{
+    check_existing_path_contained, clear_readonly, ensure_safe_parent_dirs, reject_if_symlink,
+};
 use crate::planner::{LocalCopySlice, PlannedFile, WriteSlice};
 
 struct FileSlot {
@@ -24,13 +27,14 @@ struct FileSlot {
 }
 
 pub struct ScatterWriter {
+    install_dir: PathBuf,
     slots: Vec<FileSlot>,
     fd_cache: Mutex<LruCache<usize, Arc<File>>>,
     files_completed: AtomicUsize,
 }
 
 impl ScatterWriter {
-    pub fn new(files: Vec<PlannedFile>, max_open_files: usize) -> Self {
+    pub fn new(install_dir: PathBuf, files: Vec<PlannedFile>, max_open_files: usize) -> Self {
         let cap = NonZeroUsize::new(max_open_files.max(4)).unwrap();
         let slots = files
             .into_iter()
@@ -46,6 +50,7 @@ impl ScatterWriter {
             .collect();
 
         Self {
+            install_dir,
             slots,
             fd_cache: Mutex::new(LruCache::new(cap)),
             files_completed: AtomicUsize::new(0),
@@ -81,9 +86,10 @@ impl ScatterWriter {
         let mut total_copied = 0u64;
         let mut buf = Vec::new();
 
-        // Open source file once per PlannedFile (all local_copies for a file share the same src_path).
-        let src_path = &slot.plan.local_copies[0].src_path;
-        let src = File::open(src_path)?;
+        // Validate source file stays strictly within `install_dir` and is not a symlink.
+        let safe_src =
+            check_existing_path_contained(&self.install_dir, &slot.plan.rel_path, false)?;
+        let src = open_existing_regular_file(&safe_src)?;
 
         for LocalCopySlice {
             src_offset,
@@ -152,6 +158,22 @@ impl ScatterWriter {
         Ok(total_written)
     }
 
+    fn resolve_safe_staging(&self, plan: &PlannedFile) -> Result<(PathBuf, PathBuf)> {
+        let safe_parent = ensure_safe_parent_dirs(&self.install_dir, &plan.rel_path)?;
+        let target_name = plan
+            .rel_path
+            .file_name()
+            .ok_or_else(|| ManifestError::UnsafePath {
+                path: plan.filename.clone(),
+                reason: "missing filename",
+            })?;
+        let safe_target = safe_parent.join(target_name);
+        let mut staging_name = target_name.to_os_string();
+        staging_name.push(".era.tmp");
+        let safe_staging = safe_parent.join(staging_name);
+        Ok((safe_staging, safe_target))
+    }
+
     fn get_or_open(&self, file_id: usize) -> Result<Arc<File>> {
         // Fast path: check LRU cache.
         {
@@ -162,29 +184,43 @@ impl ScatterWriter {
         }
 
         let slot = &self.slots[file_id];
-        let write_path = &slot.plan.staging_path;
+        let (safe_staging, _) = self.resolve_safe_staging(&slot.plan)?;
 
-        // One-time file initialization (mkdir + create + set_len).
+        // One-time file initialization (symlink-safe mkdir + create_new/resume + set_len).
         if !slot.initialized.load(Ordering::Acquire) {
             let _guard = slot.init_lock.lock().unwrap_or_else(|e| e.into_inner());
             if !slot.initialized.load(Ordering::Relaxed) {
-                if let Some(parent) = write_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                clear_readonly(write_path);
-                let already_sized = !slot.plan.use_staging
-                    && fs::metadata(write_path)
-                        .map(|m| m.len() == slot.plan.file_size)
-                        .unwrap_or(false);
-                let f = OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(slot.plan.use_staging)
-                    .open(write_path)?;
-                if !already_sized {
+                reject_if_symlink(&safe_staging)?;
+
+                let f = if slot.plan.resume_existing_staging
+                    && fs::symlink_metadata(&safe_staging)
+                        .map(|m| m.file_type().is_file() && m.len() == slot.plan.file_size)
+                        .unwrap_or(false)
+                {
+                    clear_readonly(&safe_staging);
+                    open_existing_regular_file_rw(&safe_staging)?
+                } else {
+                    if let Ok(meta) = fs::symlink_metadata(&safe_staging) {
+                        if meta.file_type().is_symlink() {
+                            return Err(ManifestError::UnsafePath {
+                                path: safe_staging.display().to_string(),
+                                reason: "refusing to overwrite symlink staging file",
+                            }
+                            .into());
+                        }
+                        clear_readonly(&safe_staging);
+                        fs::remove_file(&safe_staging)?;
+                    }
+                    // `create_new(true)` uses O_CREAT|O_EXCL / CREATE_NEW, never following symlinks.
+                    let f = OpenOptions::new()
+                        .create_new(true)
+                        .read(true)
+                        .write(true)
+                        .open(&safe_staging)?;
                     f.set_len(slot.plan.file_size)?;
-                }
+                    f
+                };
+
                 slot.initialized.store(true, Ordering::Release);
                 let arc = Arc::new(f);
                 let mut cache = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -193,7 +229,7 @@ impl ScatterWriter {
             }
         }
 
-        let f = OpenOptions::new().read(true).write(true).open(write_path)?;
+        let f = open_existing_regular_file_rw(&safe_staging)?;
         let arc = Arc::new(f);
         let mut cache = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.put(file_id, Arc::clone(&arc));
@@ -208,24 +244,84 @@ impl ScatterWriter {
         }
 
         let plan = &self.slots[file_id].plan;
+        let (safe_staging, safe_target) = self.resolve_safe_staging(plan)?;
 
-        if plan.use_staging && plan.staging_path.exists() {
-            clear_readonly(&plan.target_path);
-            rename_replace(&plan.staging_path, &plan.target_path)?;
-        }
+        if plan.use_staging && safe_staging.symlink_metadata().is_ok() {
+            reject_if_symlink(&safe_staging)?;
 
-        #[cfg(unix)]
-        if plan.executable && plan.target_path.exists() {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = fs::metadata(&plan.target_path)?;
-            let mut perms = meta.permissions();
-            perms.set_mode(perms.mode() | 0o111);
-            fs::set_permissions(&plan.target_path, perms)?;
+            #[cfg(unix)]
+            if plan.executable {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = fs::symlink_metadata(&safe_staging)?;
+                if meta.file_type().is_file() {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(perms.mode() | 0o111);
+                    fs::set_permissions(&safe_staging, perms)?;
+                }
+            }
+
+            clear_readonly(&safe_target);
+            rename_replace(&safe_staging, &safe_target)?;
         }
 
         self.files_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+}
+
+fn open_existing_regular_file(path: &Path) -> Result<File> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(ManifestError::UnsafePath {
+            path: path.display().to_string(),
+            reason: "expected regular file, found symlink or non-file",
+        }
+        .into());
+    }
+    let f = File::open(path)?;
+    verify_same_regular_file(&f, &lmeta, path)?;
+    Ok(f)
+}
+
+fn open_existing_regular_file_rw(path: &Path) -> Result<File> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(ManifestError::UnsafePath {
+            path: path.display().to_string(),
+            reason: "expected regular staging file, found symlink or non-file",
+        }
+        .into());
+    }
+    let f = OpenOptions::new().read(true).write(true).open(path)?;
+    verify_same_regular_file(&f, &lmeta, path)?;
+    Ok(f)
+}
+
+fn verify_same_regular_file(f: &File, lmeta: &fs::Metadata, path: &Path) -> Result<()> {
+    let fmeta = f.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(ManifestError::UnsafePath {
+            path: path.display().to_string(),
+            reason: "opened descriptor is not a regular file",
+        }
+        .into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(ManifestError::UnsafePath {
+                path: path.display().to_string(),
+                reason: "file changed concurrently during open",
+            }
+            .into());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = lmeta;
+    }
+    Ok(())
 }
 
 fn rename_replace(src: &Path, dst: &Path) -> Result<()> {
@@ -238,13 +334,18 @@ fn rename_replace(src: &Path, dst: &Path) -> Result<()> {
     {
         // Retry briefly in case antivirus or indexing briefly holds a handle on `.era.tmp` or target.
         let mut last_err = None;
-        for attempt in 0..5 {
+        for attempt in 0u64..5 {
             if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(50 * attempt as u64));
+                std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
             }
-            if dst.exists() {
+            if let Ok(meta) = fs::symlink_metadata(dst) {
                 clear_readonly(dst);
-                if let Err(e) = fs::remove_file(dst)
+                let rm_res = if meta.is_dir() && meta.file_type().is_symlink() {
+                    fs::remove_dir(dst)
+                } else {
+                    fs::remove_file(dst)
+                };
+                if let Err(e) = rm_res
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
                     last_err = Some(e);
@@ -262,49 +363,98 @@ fn rename_replace(src: &Path, dst: &Path) -> Result<()> {
     }
 }
 
-/// Creates empty files, validated symlinks, and removes obsolete files.
+/// Safely creates empty files (via atomic staging), validated symlinks, and removes obsolete files,
+/// rejecting any operation that would traverse a symbolic link directory outside `install_dir`.
 pub fn apply_metadata_file_ops(
+    install_dir: &Path,
     empty_files: &[impl AsRef<Path>],
     symlinks: &[(impl AsRef<Path>, impl AsRef<Path>)],
     files_to_delete: &[impl AsRef<Path>],
 ) -> Result<()> {
-    for p in empty_files {
-        let path = p.as_ref();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    for rel in empty_files {
+        let rel = rel.as_ref();
+        let safe_parent = ensure_safe_parent_dirs(install_dir, rel)?;
+        let fname = rel.file_name().ok_or_else(|| ManifestError::UnsafePath {
+            path: rel.display().to_string(),
+            reason: "empty file path missing filename",
+        })?;
+        let safe_target = safe_parent.join(fname);
+        let mut tmp_name = fname.to_os_string();
+        tmp_name.push(".era.tmp");
+        let safe_tmp = safe_parent.join(tmp_name);
+
+        reject_if_symlink(&safe_tmp)?;
+        if safe_tmp.symlink_metadata().is_ok() {
+            clear_readonly(&safe_tmp);
+            fs::remove_file(&safe_tmp)?;
         }
-        clear_readonly(path);
-        File::create(path)?;
+        // Create empty staging file with O_CREAT|O_EXCL / CREATE_NEW and atomically rename.
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&safe_tmp)?;
+        clear_readonly(&safe_target);
+        rename_replace(&safe_tmp, &safe_target)?;
     }
 
-    for (link_path, target) in symlinks {
-        let link = link_path.as_ref();
-        if let Some(parent) = link.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if link.symlink_metadata().is_ok() {
-            clear_readonly(link);
-            let _ = fs::remove_file(link);
+    for (rel_link, rel_target) in symlinks {
+        let rel_link = rel_link.as_ref();
+        let rel_target = rel_target.as_ref();
+        let safe_parent = ensure_safe_parent_dirs(install_dir, rel_link)?;
+        let fname = rel_link
+            .file_name()
+            .ok_or_else(|| ManifestError::UnsafePath {
+                path: rel_link.display().to_string(),
+                reason: "symlink path missing filename",
+            })?;
+        let safe_link = safe_parent.join(fname);
+
+        if let Ok(meta) = fs::symlink_metadata(&safe_link) {
+            clear_readonly(&safe_link);
+            if meta.is_dir() && meta.file_type().is_symlink() {
+                fs::remove_dir(&safe_link)?;
+            } else {
+                fs::remove_file(&safe_link)?;
+            }
         }
         #[cfg(unix)]
-        std::os::unix::fs::symlink(target.as_ref(), link)?;
+        std::os::unix::fs::symlink(rel_target, &safe_link)?;
         #[cfg(windows)]
         {
-            if let Err(e) = std::os::windows::fs::symlink_file(target.as_ref(), link) {
-                tracing::warn!(
-                    link = %link.display(),
-                    target = %target.as_ref().display(),
-                    error = %e,
-                    "Failed to create symlink on Windows (enable Developer Mode or run elevated)"
-                );
+            let win_target = PathBuf::from(rel_target.to_string_lossy().replace('/', "\\"));
+            let resolved_target = safe_parent.join(&win_target);
+            let res = if resolved_target.is_dir() {
+                std::os::windows::fs::symlink_dir(&win_target, &safe_link)
+            } else {
+                std::os::windows::fs::symlink_file(&win_target, &safe_link)
+            };
+            if let Err(e) = res {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "failed to create Windows symlink '{}' -> '{}': {e} (enable Windows Developer Mode or run as Administrator)",
+                        safe_link.display(),
+                        win_target.display()
+                    ),
+                )
+                .into());
             }
         }
     }
 
-    for del in files_to_delete {
-        let p = del.as_ref();
-        clear_readonly(p);
-        let _ = fs::remove_file(p);
+    for rel_del in files_to_delete {
+        let rel_del = rel_del.as_ref();
+        let safe_path = check_existing_path_contained(install_dir, rel_del, true)?;
+        clear_readonly(&safe_path);
+        match fs::symlink_metadata(&safe_path) {
+            Ok(meta) if meta.is_dir() && meta.file_type().is_symlink() => {
+                let _ = fs::remove_dir(&safe_path);
+            }
+            Ok(_) => {
+                let _ = fs::remove_file(&safe_path);
+            }
+            Err(_) => {}
+        }
     }
 
     Ok(())

@@ -126,26 +126,36 @@ fn verify_single_file(
         }
     };
 
-    let full = install_dir.join(&rel);
+    let full =
+        match crate::fs_ops::check_existing_path_contained(install_dir, &rel, fm.is_symlink()) {
+            Ok(p) => p,
+            Err(e) => {
+                return FileVerifyEntry {
+                    filename: fm.filename.clone(),
+                    status: FileVerifyStatus::UnsafePath(e.to_string()),
+                    size: fm.file_size,
+                };
+            }
+        };
+
     if fm.is_symlink() {
         let status = match std::fs::symlink_metadata(&full) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                #[cfg(unix)]
-                {
-                    let expected = std::path::PathBuf::from(fm.symlink_target.replace('\\', "/"));
-                    match std::fs::read_link(&full) {
-                        Ok(actual) if actual == expected => FileVerifyStatus::Ok,
-                        Ok(actual) => FileVerifyStatus::IoError(format!(
-                            "symlink target mismatch: expected '{}', got '{}'",
-                            expected.display(),
-                            actual.display()
-                        )),
-                        Err(e) => FileVerifyStatus::IoError(e.to_string()),
+                let expected = normalize_symlink_target_for_cmp(&fm.symlink_target);
+                match std::fs::read_link(&full) {
+                    Ok(actual) => {
+                        let actual_norm =
+                            normalize_symlink_target_for_cmp(&actual.to_string_lossy());
+                        if actual_norm == expected {
+                            FileVerifyStatus::Ok
+                        } else {
+                            FileVerifyStatus::IoError(format!(
+                                "symlink target mismatch: expected '{}', got '{}'",
+                                expected, actual_norm
+                            ))
+                        }
                     }
-                }
-                #[cfg(not(unix))]
-                {
-                    FileVerifyStatus::Ok
+                    Err(e) => FileVerifyStatus::IoError(e.to_string()),
                 }
             }
             Ok(_) => FileVerifyStatus::IoError("expected symlink, found regular entry".into()),
@@ -159,7 +169,25 @@ fn verify_single_file(
         };
     }
 
-    let meta = match std::fs::metadata(&full) {
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return FileVerifyEntry {
+                filename: fm.filename.clone(),
+                status: FileVerifyStatus::UnsafePath(
+                    "expected regular file, found symbolic link".into(),
+                ),
+                size: fm.file_size,
+            };
+        }
+        Ok(m) if !m.file_type().is_file() => {
+            return FileVerifyEntry {
+                filename: fm.filename.clone(),
+                status: FileVerifyStatus::IoError(
+                    "expected regular file, found directory or special file".into(),
+                ),
+                size: fm.file_size,
+            };
+        }
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return FileVerifyEntry {
@@ -200,6 +228,31 @@ fn verify_single_file(
         }
     };
 
+    // Guard against concurrent symlink swap between symlink_metadata() and open().
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match file.metadata() {
+            Ok(fmeta) if fmeta.dev() == meta.dev() && fmeta.ino() == meta.ino() => {}
+            Ok(_) => {
+                return FileVerifyEntry {
+                    filename: fm.filename.clone(),
+                    status: FileVerifyStatus::UnsafePath(
+                        "file changed concurrently during verify open".into(),
+                    ),
+                    size: fm.file_size,
+                };
+            }
+            Err(e) => {
+                return FileVerifyEntry {
+                    filename: fm.filename.clone(),
+                    status: FileVerifyStatus::IoError(e.to_string()),
+                    size: fm.file_size,
+                };
+            }
+        }
+    }
+
     let mut hasher = Sha1::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
@@ -238,4 +291,10 @@ fn verify_single_file(
             size: fm.file_size,
         }
     }
+}
+
+fn normalize_symlink_target_for_cmp(raw: &str) -> String {
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let norm = stripped.replace('\\', "/");
+    norm.strip_prefix("./").unwrap_or(&norm).to_string()
 }

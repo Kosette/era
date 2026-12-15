@@ -378,13 +378,17 @@ fn latest_mtime_in_dir(dir: &Path) -> Option<DateTime<Utc>> {
             continue;
         };
         for entry in rd.flatten() {
-            let p = entry.path();
-            let Ok(meta) = entry.metadata() else {
+            let Ok(ty) = entry.file_type() else {
                 continue;
             };
-            if meta.is_dir() {
+            if ty.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ty.is_dir() {
                 stack.push(p);
-            } else if meta.is_file()
+            } else if ty.is_file()
+                && let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
                 && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
             {
@@ -454,15 +458,21 @@ async fn download_single_save(
     fs::create_dir_all(dest_dir)?;
 
     for fm in &manifest.files {
-        // Strictly validate every path from remote cloud save manifest!
+        // Strictly validate every path from remote cloud save manifest and block symlink escapes!
         let rel = validate_relative_path(&fm.filename)
             .with_context(|| format!("Rejected unsafe cloud save path '{}'", fm.filename))?;
-        let target = dest_dir.join(&rel);
-        let parent = target.parent().unwrap_or(dest_dir);
-        fs::create_dir_all(parent)?;
+        let safe_parent = era_downloader::ensure_safe_parent_dirs(dest_dir, &rel)
+            .with_context(|| format!("Rejected symlink escape in save path '{}'", fm.filename))?;
+        let fname = rel
+            .file_name()
+            .with_context(|| format!("Cloud save path missing filename: '{}'", fm.filename))?;
+        let target = safe_parent.join(fname);
+        era_downloader::reject_if_symlink(&target).with_context(|| {
+            format!("Refusing to overwrite symlink save file '{}'", fm.filename)
+        })?;
 
         let mut hasher = Sha1::new();
-        let mut tmp = NamedTempFile::new_in(parent)?;
+        let mut tmp = NamedTempFile::new_in(&safe_parent)?;
         for cp in &fm.chunk_parts {
             let data = chunk_data_map.get(&cp.guid).with_context(|| {
                 format!("Missing cloud save chunk {} for {}", cp.guid, fm.filename)
@@ -606,11 +616,15 @@ pub fn package_savegame_blobs(
     while let Some(cur) = stack.pop() {
         for entry in fs::read_dir(&cur)? {
             let entry = entry?;
+            let ty = entry.file_type()?;
             let p = entry.path();
-            let meta = entry.metadata()?;
-            if meta.is_dir() {
+            if ty.is_symlink() {
+                warn!(path = %p.display(), "Skipping symlink in local save directory");
+                continue;
+            }
+            if ty.is_dir() {
                 stack.push(p);
-            } else if meta.is_file() {
+            } else if ty.is_file() {
                 let rel = p
                     .strip_prefix(input_dir)?
                     .to_string_lossy()
@@ -1065,9 +1079,17 @@ mod tests {
     #[test]
     fn cloud_save_packaging_and_glob_filters() {
         let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("secret.sav"), b"top_secret").unwrap();
         fs::create_dir_all(dir.path().join("slots")).unwrap();
         fs::write(dir.path().join("slots/save1.sav"), b"hero_level_99").unwrap();
         fs::write(dir.path().join("debug.log"), b"ignore me").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.sav"),
+            dir.path().join("slots/linked.sav"),
+        )
+        .unwrap();
 
         let blobs = package_savegame_blobs(
             dir.path(),

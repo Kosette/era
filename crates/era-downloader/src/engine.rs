@@ -127,7 +127,11 @@ pub async fn execute_install_plan(
         .map(|f| f.id)
         .collect();
 
-    let writer = Arc::new(ScatterWriter::new(plan.files, config.max_open_files));
+    let writer = Arc::new(ScatterWriter::new(
+        plan.install_dir.clone(),
+        plan.files,
+        config.max_open_files,
+    ));
     writer.finalize_already_complete()?;
     stats
         .files_completed
@@ -217,7 +221,12 @@ pub async fn execute_install_plan(
     }
 
     // 3. Apply empty files, symlinks, and deletions after chunk writes finish cleanly.
-    apply_metadata_file_ops(&plan.empty_files, &plan.symlinks, &plan.files_to_delete)?;
+    apply_metadata_file_ops(
+        &plan.install_dir,
+        &plan.empty_files,
+        &plan.symlinks,
+        &plan.files_to_delete,
+    )?;
     stats
         .files_completed
         .store(writer.files_completed(), Ordering::Relaxed);

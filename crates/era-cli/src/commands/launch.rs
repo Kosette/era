@@ -64,6 +64,17 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
             app_name
         );
     }
+    let canon_install = std::fs::canonicalize(&ig.install_path)
+        .with_context(|| format!("Invalid install path '{}'", ig.install_path.display()))?;
+    let canon_exe = std::fs::canonicalize(&exe_path)
+        .with_context(|| format!("Failed to resolve executable '{}'", exe_path.display()))?;
+    if !canon_exe.starts_with(&canon_install) {
+        bail!(
+            "Refusing to launch executable '{}' that resolves outside installation directory '{}'.",
+            exe_path.display(),
+            ig.install_path.display()
+        );
+    }
     let working_dir = exe_path
         .parent()
         .map(PathBuf::from)

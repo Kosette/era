@@ -7,7 +7,10 @@ pub mod writer;
 
 pub use engine::{DownloadConfig, DownloadStats, StatsSnapshot, execute_install_plan};
 pub use error::{DownloaderError, Result};
-pub use fs_ops::{check_free_space, clear_readonly, move_directory, uninstall_manifest_files};
+pub use fs_ops::{
+    check_existing_path_contained, check_free_space, clear_readonly, ensure_safe_parent_dirs,
+    move_directory, reject_if_symlink, uninstall_manifest_files,
+};
 pub use planner::{InstallPlan, PlanOptions, PlanSummary, build_install_plan};
 pub use verify::{
     FileVerifyEntry, FileVerifyStatus, VerifyProgress, VerifyReport, verify_manifest_files,
@@ -314,5 +317,198 @@ mod tests {
         let removed = uninstall_manifest_files(&install_dir, &m_v2).unwrap();
         assert_eq!(removed, 2);
         assert!(!install_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn unified_staging_protects_existing_files_and_resumes_chunks() {
+        let tmp = TempDir::new().unwrap();
+        let install_dir = tmp.path().join("game");
+        std::fs::create_dir_all(&install_dir).unwrap();
+
+        // Two 32 KiB chunks composing one 64 KiB file
+        let part1 = vec![0x11u8; 32 * 1024];
+        let part2 = vec![0x22u8; 32 * 1024];
+        let mut full_content = Vec::new();
+        full_content.extend_from_slice(&part1);
+        full_content.extend_from_slice(&part2);
+
+        let c1 = Chunk::from_data(part1.clone(), false).unwrap();
+        let c2 = Chunk::from_data(part2.clone(), false).unwrap();
+        let c1_wire = c1.serialize(true).unwrap();
+        let c2_wire = c2.serialize(true).unwrap();
+
+        let ci1 = ChunkInfo {
+            guid: c1.header.guid,
+            rolling_hash: c1.header.rolling_hash,
+            sha_hash: c1.header.sha_hash.unwrap(),
+            group_num: c1.header.guid.computed_group_num(),
+            window_size: c1.data.len() as u32,
+            file_size: c1_wire.len() as i64,
+            secret_guid: None,
+            window_size_compressed: 0,
+            encryption_tag: None,
+        };
+        let ci2 = ChunkInfo {
+            guid: c2.header.guid,
+            rolling_hash: c2.header.rolling_hash,
+            sha_hash: c2.header.sha_hash.unwrap(),
+            group_num: c2.header.guid.computed_group_num(),
+            window_size: c2.data.len() as u32,
+            file_size: c2_wire.len() as i64,
+            secret_guid: None,
+            window_size_compressed: 0,
+            encryption_tag: None,
+        };
+
+        let mut manifest = Manifest::default();
+        manifest.meta.feature_level = 18;
+        manifest.meta.app_name = "StageResume".into();
+        manifest.chunks.push(ci1.clone());
+        manifest.chunks.push(ci2.clone());
+        manifest.files.push(FileManifest {
+            filename: "data.bin".into(),
+            sha_hash: Sha1::digest(&full_content).into(),
+            file_size: full_content.len() as u64,
+            chunk_parts: vec![
+                ChunkPart {
+                    guid: c1.header.guid,
+                    offset: 0,
+                    size: part1.len() as u32,
+                    file_offset: 0,
+                },
+                ChunkPart {
+                    guid: c2.header.guid,
+                    offset: 0,
+                    size: part2.len() as u32,
+                    file_offset: part1.len() as u64,
+                },
+            ],
+            ..Default::default()
+        });
+
+        // Pre-populate an existing file at target path (no old_manifest => treated as "added")
+        std::fs::write(install_dir.join("data.bin"), b"original_untouched").unwrap();
+
+        // Simulate prior interrupted run: chunk 1 already landed in `data.bin.era.tmp`
+        let mut partial_staging = vec![0u8; full_content.len()];
+        partial_staging[..part1.len()].copy_from_slice(&part1);
+        std::fs::write(install_dir.join("data.bin.era.tmp"), &partial_staging).unwrap();
+
+        let mut resumed = HashSet::new();
+        resumed.insert(c1.header.guid.to_dashed_lower());
+
+        let plan = build_install_plan(
+            &install_dir,
+            &manifest,
+            None,
+            &PlanOptions {
+                resumed_chunks: resumed,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Must ALWAYS use staging even when overwriting an "added" file, and resume chunk 1!
+        assert_eq!(plan.files.len(), 1);
+        assert!(plan.files[0].use_staging);
+        assert!(plan.files[0].resume_existing_staging);
+        assert_eq!(plan.summary.chunks_resumed, 1);
+        assert_eq!(plan.summary.chunks_to_download, 1);
+
+        // Serve ONLY chunk 2 on CDN (chunk 1 would 404 if re-requested!)
+        let mut blobs = HashMap::new();
+        blobs.insert(ci2.cdn_path(18), c2_wire);
+        let cdn = start_cdn(Arc::new(MockCdn {
+            blobs,
+            flaky_path: None,
+            flaky_hits: AtomicUsize::new(0),
+        }))
+        .await;
+
+        let (_ct, cr) = watch::channel(false);
+        execute_install_plan(
+            plan,
+            DownloadConfig {
+                base_urls: vec![cdn],
+                ..Default::default()
+            },
+            Arc::new(DownloadStats::default()),
+            None,
+            cr,
+        )
+        .await
+        .unwrap();
+
+        assert!(!install_dir.join("data.bin.era.tmp").exists());
+        let report = verify_manifest_files(&install_dir, &manifest, None).unwrap();
+        assert!(
+            report.is_valid(),
+            "verify failed after resume: {:?}",
+            report
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_symlink_directory_escape_and_verifies_symlink_targets() {
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside");
+        let install_dir = tmp.path().join("install");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"do_not_touch").unwrap();
+
+        // Pre-seed a symlinked directory inside `install_dir` pointing outside
+        std::os::unix::fs::symlink(&outside, install_dir.join("escape")).unwrap();
+
+        let mut manifest = Manifest::default();
+        manifest.meta.feature_level = 18;
+        manifest.files.push(FileManifest {
+            filename: "escape/secret.txt".into(),
+            sha_hash: Sha1::digest(b"do_not_touch").into(),
+            file_size: 12,
+            ..Default::default()
+        });
+
+        // 1. Planner must reject symlinked ancestor directory
+        assert!(
+            build_install_plan(&install_dir, &manifest, None, &PlanOptions::default()).is_err()
+        );
+
+        // 2. Verifier must flag symlinked ancestor directory as UnsafePath
+        let rep = verify_manifest_files(&install_dir, &manifest, None).unwrap();
+        assert!(!rep.is_valid());
+        assert!(matches!(
+            rep.entries[0].status,
+            FileVerifyStatus::UnsafePath(_)
+        ));
+
+        // 3. Uninstall must NOT follow symlinked directory to delete outside/secret.txt
+        let _ = uninstall_manifest_files(&install_dir, &manifest).unwrap();
+        assert!(outside.join("secret.txt").exists());
+
+        // 4. Verifier detects symlink where regular file is expected & wrong symlink targets
+        let dir2 = tmp.path().join("install2");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join("real.txt"), b"hello").unwrap();
+        std::os::unix::fs::symlink("real.txt", dir2.join("fake_regular.txt")).unwrap();
+        std::os::unix::fs::symlink("wrong.txt", dir2.join("bad_link")).unwrap();
+
+        let mut m2 = Manifest::default();
+        m2.files.push(FileManifest {
+            filename: "fake_regular.txt".into(),
+            sha_hash: Sha1::digest(b"hello").into(),
+            file_size: 5,
+            ..Default::default()
+        });
+        m2.files.push(FileManifest {
+            filename: "bad_link".into(),
+            symlink_target: "real.txt".into(),
+            ..Default::default()
+        });
+
+        let rep2 = verify_manifest_files(&dir2, &m2, None).unwrap();
+        assert!(!rep2.is_valid());
+        assert_eq!(rep2.corrupted_files.len(), 2);
     }
 }

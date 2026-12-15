@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use era_manifest::{Manifest, validate_relative_path};
+use era_manifest::{Manifest, ManifestError, validate_relative_path};
 use tracing::{debug, warn};
 
 use crate::error::{DownloaderError, Result};
@@ -34,6 +34,162 @@ pub fn clear_readonly(path: &Path) {
     }
 }
 
+/// Rejects `path` if it exists on disk as a symbolic link.
+pub fn reject_if_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ManifestError::UnsafePath {
+            path: path.display().to_string(),
+            reason: "refusing to follow symlink target",
+        }
+        .into()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Safely ensures all parent directories for relative path `rel` exist under `root`
+/// without traversing or creating through any symbolic link / junction component.
+/// Returns the canonicalized parent directory verified to remain inside `canonicalize(root)`.
+pub fn ensure_safe_parent_dirs(root: &Path, rel: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(root)?;
+    let canon_root = fs::canonicalize(root)?;
+    let mut cur = canon_root.clone();
+
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(ManifestError::UnsafePath {
+                    path: rel.display().to_string(),
+                    reason: "non-normal parent directory component",
+                }
+                .into());
+            };
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(ManifestError::UnsafePath {
+                        path: cur.display().to_string(),
+                        reason: "symlink directory component is forbidden",
+                    }
+                    .into());
+                }
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(ManifestError::UnsafePath {
+                        path: cur.display().to_string(),
+                        reason: "parent path component is not a directory",
+                    }
+                    .into());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Err(create_err) = fs::create_dir(&cur) {
+                        // Concurrent workers may create the same directory simultaneously; re-validate.
+                        if create_err.kind() == std::io::ErrorKind::AlreadyExists {
+                            let meta = fs::symlink_metadata(&cur)?;
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                return Err(ManifestError::UnsafePath {
+                                    path: cur.display().to_string(),
+                                    reason: "concurrently created parent is not a real directory",
+                                }
+                                .into());
+                            }
+                        } else {
+                            return Err(create_err.into());
+                        }
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    let canon_parent = fs::canonicalize(&cur)?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(ManifestError::UnsafePath {
+            path: rel.display().to_string(),
+            reason: "resolved parent directory escapes target root",
+        }
+        .into());
+    }
+    Ok(canon_parent)
+}
+
+/// Validates that an existing path `root.join(rel)` has no symbolic link / junction
+/// ancestor directory components and stays within `canonicalize(root)`.
+/// When `allow_leaf_symlink` is false, also rejects if the final leaf entry is a symlink.
+pub fn check_existing_path_contained(
+    root: &Path,
+    rel: &Path,
+    allow_leaf_symlink: bool,
+) -> Result<PathBuf> {
+    if !root.exists() {
+        return Ok(root.join(rel));
+    }
+    let canon_root = fs::canonicalize(root)?;
+    let mut cur = canon_root.clone();
+
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(ManifestError::UnsafePath {
+                    path: rel.display().to_string(),
+                    reason: "non-normal parent directory component",
+                }
+                .into());
+            };
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(ManifestError::UnsafePath {
+                        path: cur.display().to_string(),
+                        reason: "symlink directory component is forbidden",
+                    }
+                    .into());
+                }
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(ManifestError::UnsafePath {
+                        path: cur.display().to_string(),
+                        reason: "parent path component is not a directory",
+                    }
+                    .into());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(root.join(rel));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    let canon_parent = fs::canonicalize(&cur)?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(ManifestError::UnsafePath {
+            path: rel.display().to_string(),
+            reason: "resolved parent directory escapes target root",
+        }
+        .into());
+    }
+
+    let full = match rel.file_name() {
+        Some(name) => canon_parent.join(name),
+        None => {
+            return Err(ManifestError::UnsafePath {
+                path: rel.display().to_string(),
+                reason: "path missing filename",
+            }
+            .into());
+        }
+    };
+
+    if !allow_leaf_symlink {
+        reject_if_symlink(&full)?;
+    }
+
+    Ok(full)
+}
+
 /// Checks whether the filesystem containing `target_dir` (or its nearest existing ancestor)
 /// has at least `required_bytes` available.
 pub fn check_free_space(target_dir: &Path, required_bytes: u64) -> Result<()> {
@@ -62,6 +218,7 @@ pub fn check_free_space(target_dir: &Path, required_bytes: u64) -> Result<()> {
 }
 
 /// Safely removes all files listed in `manifest` inside `install_dir` and prunes empty directories.
+/// Rejects removing through symlinked ancestor directories so uninstall can never delete files outside `install_dir`.
 pub fn uninstall_manifest_files(install_dir: &Path, manifest: &Manifest) -> Result<usize> {
     let mut dirs_to_prune: BTreeSet<PathBuf> = BTreeSet::new();
     let mut removed = 0usize;
@@ -74,7 +231,13 @@ pub fn uninstall_manifest_files(install_dir: &Path, manifest: &Manifest) -> Resu
                 continue;
             }
         };
-        let full = install_dir.join(&rel);
+        let full = match check_existing_path_contained(install_dir, &rel, true) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(filename = %fm.filename, error = %e, "Skipping symlink-escaping path during uninstall");
+                continue;
+            }
+        };
         if let Some(parent) = rel.parent() {
             let mut cur = parent.to_path_buf();
             while !cur.as_os_str().is_empty() {
@@ -85,19 +248,26 @@ pub fn uninstall_manifest_files(install_dir: &Path, manifest: &Manifest) -> Resu
             }
         }
         clear_readonly(&full);
-        match fs::remove_file(&full) {
+        let remove_res = match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.is_dir() && meta.file_type().is_symlink() => fs::remove_dir(&full),
+            Ok(_) => fs::remove_file(&full),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e),
+        };
+        match remove_res {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => warn!(path = %full.display(), error = %e, "Failed to remove file"),
         }
     }
 
-    // Prune deepest directories first.
+    // Prune deepest real directories first (never following symlinked directories).
     let mut sorted_dirs: Vec<PathBuf> = dirs_to_prune.into_iter().collect();
     sorted_dirs.sort_by_key(|a| std::cmp::Reverse(a.as_os_str().len()));
     for rel_dir in sorted_dirs {
-        let full_dir = install_dir.join(&rel_dir);
-        let _ = fs::remove_dir(&full_dir);
+        if let Ok(full_dir) = check_existing_path_contained(install_dir, &rel_dir, false) {
+            let _ = fs::remove_dir(&full_dir);
+        }
     }
     let _ = fs::remove_dir(install_dir);
 
