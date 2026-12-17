@@ -460,28 +460,36 @@ impl EpicClient {
 
         #[derive(Deserialize)]
         struct QueryParam {
+            #[serde(default, deserialize_with = "crate::models::deserialize_null_default")]
             name: String,
+            #[serde(default, deserialize_with = "crate::models::deserialize_null_default")]
             value: String,
         }
         #[derive(Deserialize)]
         struct ManifestEntry {
+            #[serde(default, deserialize_with = "crate::models::deserialize_null_default")]
             uri: String,
-            #[serde(rename = "queryParams", default)]
+            #[serde(
+                rename = "queryParams",
+                default,
+                deserialize_with = "crate::models::deserialize_null_default"
+            )]
             query_params: Vec<QueryParam>,
         }
         #[derive(Deserialize)]
         struct Element {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "crate::models::deserialize_null_default")]
             hash: String,
             #[serde(rename = "isPreloaded", default)]
             is_preloaded: Option<bool>,
             #[serde(default)]
-            secrets: Option<HashMap<String, String>>,
-            #[serde(default)]
+            secrets: Option<HashMap<String, Option<String>>>,
+            #[serde(default, deserialize_with = "crate::models::deserialize_null_default")]
             manifests: Vec<ManifestEntry>,
         }
         #[derive(Deserialize)]
         struct ManifestApiResp {
+            #[serde(default, deserialize_with = "crate::models::deserialize_null_default")]
             elements: Vec<Element>,
         }
 
@@ -495,6 +503,9 @@ impl EpicClient {
         let mut base_urls = Vec::new();
         let mut manifest_urls = Vec::new();
         for m in elem.manifests {
+            if m.uri.is_empty() {
+                continue;
+            }
             let uri_no_query = m.uri.split('?').next().unwrap_or(&m.uri);
             if let Some((base, _)) = uri_no_query.rsplit_once('/') {
                 let b = base.to_string();
@@ -508,10 +519,15 @@ impl EpicClient {
                 let qp: Vec<String> = m
                     .query_params
                     .into_iter()
+                    .filter(|p| !p.name.is_empty())
                     .map(|p| format!("{}={}", p.name, p.value))
                     .collect();
-                let sep = if m.uri.contains('?') { '&' } else { '?' };
-                manifest_urls.push(format!("{}{}{}", m.uri, sep, qp.join("&")));
+                if qp.is_empty() {
+                    manifest_urls.push(m.uri);
+                } else {
+                    let sep = if m.uri.contains('?') { '&' } else { '?' };
+                    manifest_urls.push(format!("{}{}{}", m.uri, sep, qp.join("&")));
+                }
             }
         }
 
@@ -523,7 +539,7 @@ impl EpicClient {
             .secrets
             .unwrap_or_default()
             .into_iter()
-            .map(|(k, v)| (k.to_uppercase(), Zeroizing::new(v)))
+            .filter_map(|(k, v)| v.map(|val| (k.to_uppercase(), Zeroizing::new(val))))
             .collect();
 
         Ok(ManifestDownloadInfo {
@@ -670,9 +686,20 @@ impl EpicClient {
             if parts.len() < 5 {
                 continue;
             }
+            let manifest_name = parts[4].to_string();
             let last_modified = chrono::DateTime::parse_from_rfc3339(&entry.last_modified)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| {
+                .ok()
+                .or_else(|| {
+                    let stem = manifest_name.strip_suffix(".manifest")?;
+                    let naive =
+                        chrono::NaiveDateTime::parse_from_str(stem, "%Y.%m.%d-%H.%M.%S").ok()?;
+                    Some(chrono::DateTime::from_naive_utc_and_offset(
+                        naive,
+                        chrono::Utc,
+                    ))
+                })
+                .unwrap_or_else(|| {
                     warn!(
                         path = %remote_path,
                         raw = %entry.last_modified,
@@ -681,7 +708,6 @@ impl EpicClient {
                     chrono::DateTime::UNIX_EPOCH
                 });
             let app_name = parts[2].to_string();
-            let manifest_name = parts[4].to_string();
             out.push(CloudSaveManifestRef {
                 app_name,
                 remote_path,

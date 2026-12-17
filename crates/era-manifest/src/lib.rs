@@ -233,6 +233,9 @@ mod tests {
             "AppNameString": "LegacyGame",
             "BuildVersionString": "1.0",
             "LaunchExeString": "game.exe",
+            "LaunchCommand": null,
+            "PrereqIds": null,
+            "CustomFields": null,
             "ChunkFilesizeList": {
                 "0102030405060708090A0B0C0D0E0F10": "000004000000000000000000"
             },
@@ -250,6 +253,7 @@ mod tests {
                     "Filename": "bin/game.exe",
                     "FileHash": "001002003004005006007008009010011012013014015016017018019020",
                     "bIsUnixExecutable": true,
+                    "InstallTags": null,
                     "FileChunkParts": [
                         {
                             "Guid": "0102030405060708090A0B0C0D0E0F10",

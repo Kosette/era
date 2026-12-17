@@ -2,8 +2,22 @@ use std::collections::HashMap;
 use std::fmt;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// Deserializes a value that may be either absent (via `#[serde(default)]`) or an explicit
+/// JSON `null`, falling back to `T::default()` in both cases.
+///
+/// Epic's REST services frequently return explicit `null` for unset strings, numbers, arrays,
+/// and maps (e.g., `"hash": null, "lastModified": null` for newly allocated cloud save upload
+/// slots), which plain `#[serde(default)]` rejects with `invalid type: null`.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// A string wrapper that redacts itself in `Debug` and zeroes memory on drop.
 #[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -41,16 +55,20 @@ impl From<String> for SecretString {
 pub struct AuthSession {
     pub access_token: SecretString,
     pub expires_at: DateTime<Utc>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub refresh_token: SecretString,
     #[serde(default)]
     pub refresh_expires_at: Option<DateTime<Utc>>,
     pub account_id: String,
-    #[serde(default, alias = "displayName")]
+    #[serde(
+        default,
+        alias = "displayName",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub display_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub client_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub token_type: String,
 }
 
@@ -73,52 +91,99 @@ impl AuthSession {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExchangeCodeResponse {
     pub code: SecretString,
-    #[serde(rename = "expiresInSeconds", default)]
+    #[serde(
+        rename = "expiresInSeconds",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub expires_in_seconds: u64,
 }
 
 /// Asset entry returned by `/launcher/api/public/assets/{platform}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameAsset {
-    #[serde(rename = "appName", alias = "app_name")]
+    #[serde(
+        rename = "appName",
+        alias = "app_name",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub app_name: String,
-    #[serde(rename = "assetId", alias = "asset_id", default)]
+    #[serde(
+        rename = "assetId",
+        alias = "asset_id",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub asset_id: String,
-    #[serde(rename = "buildVersion", alias = "build_version", default)]
+    #[serde(
+        rename = "buildVersion",
+        alias = "build_version",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub build_version: String,
-    #[serde(rename = "catalogItemId", alias = "catalog_item_id", default)]
+    #[serde(
+        rename = "catalogItemId",
+        alias = "catalog_item_id",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub catalog_item_id: String,
-    #[serde(rename = "labelName", alias = "label_name", default)]
+    #[serde(
+        rename = "labelName",
+        alias = "label_name",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub label_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub namespace: String,
     #[serde(default)]
     pub metadata: serde_json::Value,
-    #[serde(rename = "sidecarRvn", alias = "sidecar_rev", default)]
+    #[serde(
+        rename = "sidecarRvn",
+        alias = "sidecar_rev",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub sidecar_rev: u64,
 }
 
 /// Catalog item metadata returned by `/catalog/api/shared/namespace/{ns}/bulk/items`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub namespace: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub developer: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub categories: Vec<CategoryEntry>,
-    #[serde(rename = "customAttributes", default)]
+    #[serde(
+        rename = "customAttributes",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub custom_attributes: HashMap<String, CustomAttribute>,
-    #[serde(rename = "dlcItemList", default)]
+    #[serde(
+        rename = "dlcItemList",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub dlc_item_list: Vec<serde_json::Value>,
     #[serde(rename = "mainGameItem", default)]
     pub main_game_item: Option<serde_json::Value>,
-    #[serde(rename = "releaseInfo", default)]
+    #[serde(
+        rename = "releaseInfo",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub release_info: Vec<serde_json::Value>,
 }
 
@@ -192,14 +257,19 @@ impl CatalogItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CategoryEntry {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomAttribute {
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub attr_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub value: String,
 }
 
@@ -232,17 +302,21 @@ pub struct CloudSaveEntry {
     pub read_link: Option<String>,
     #[serde(rename = "writeLink", default)]
     pub write_link: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub hash: String,
-    #[serde(rename = "lastModified", default)]
+    #[serde(
+        rename = "lastModified",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub last_modified: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub size: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CloudSavesResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub files: HashMap<String, CloudSaveEntry>,
 }
 

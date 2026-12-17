@@ -475,10 +475,12 @@ async fn upload_single_save(
         let Some(write_link) = entry.write_link else {
             continue;
         };
-        if let Some((key, data)) = packaged
-            .iter()
-            .find(|(k, _)| remote_key.ends_with(k.as_str()))
-        {
+        if let Some((key, data)) = packaged.iter().find(|(k, _)| {
+            remote_key == k.as_str()
+                || remote_key
+                    .strip_suffix(k.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('/'))
+        }) {
             matched_keys.insert(key.clone());
             if key.ends_with(".manifest") {
                 manifest_uploads.push((write_link, data.clone()));

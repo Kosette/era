@@ -53,59 +53,155 @@ pub fn blob_to_sha1(s: &str) -> Result<[u8; 20]> {
     Ok(out)
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct RawJsonManifest {
     #[serde(rename = "ManifestFileVersion", default)]
     manifest_file_version: Option<String>,
-    #[serde(rename = "bIsFileData", default)]
+    #[serde(
+        rename = "bIsFileData",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     is_file_data: bool,
     #[serde(rename = "AppID", default)]
     app_id: Option<String>,
-    #[serde(rename = "AppNameString", default)]
+    #[serde(
+        rename = "AppNameString",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     app_name: String,
-    #[serde(rename = "BuildVersionString", default)]
+    #[serde(
+        rename = "BuildVersionString",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     build_version: String,
-    #[serde(rename = "LaunchExeString", default)]
+    #[serde(
+        rename = "LaunchExeString",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     launch_exe: String,
-    #[serde(rename = "LaunchCommand", default)]
+    #[serde(
+        rename = "LaunchCommand",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     launch_command: String,
-    #[serde(rename = "PrereqIds", default)]
+    #[serde(
+        rename = "PrereqIds",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     prereq_ids: Vec<String>,
-    #[serde(rename = "PrereqName", default)]
+    #[serde(
+        rename = "PrereqName",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     prereq_name: String,
-    #[serde(rename = "PrereqPath", default)]
+    #[serde(
+        rename = "PrereqPath",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     prereq_path: String,
-    #[serde(rename = "PrereqArgs", default)]
+    #[serde(
+        rename = "PrereqArgs",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     prereq_args: String,
-    #[serde(rename = "ChunkFilesizeList", default)]
+    #[serde(
+        rename = "ChunkFilesizeList",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     chunk_filesize_list: HashMap<String, String>,
-    #[serde(rename = "ChunkHashList", default)]
+    #[serde(
+        rename = "ChunkHashList",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     chunk_hash_list: HashMap<String, String>,
-    #[serde(rename = "ChunkShaList", default)]
+    #[serde(
+        rename = "ChunkShaList",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     chunk_sha_list: HashMap<String, String>,
-    #[serde(rename = "DataGroupList", default)]
+    #[serde(
+        rename = "DataGroupList",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     data_group_list: HashMap<String, String>,
-    #[serde(rename = "FileManifestList", default)]
+    #[serde(
+        rename = "FileManifestList",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     file_manifest_list: Vec<RawJsonFile>,
-    #[serde(rename = "CustomFields", default)]
+    #[serde(
+        rename = "CustomFields",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     custom_fields: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
 struct RawJsonFile {
-    #[serde(rename = "Filename", default)]
+    #[serde(
+        rename = "Filename",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     filename: String,
-    #[serde(rename = "FileHash", default)]
+    #[serde(
+        rename = "FileHash",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     file_hash: String,
-    #[serde(rename = "bIsReadOnly", default)]
+    #[serde(
+        rename = "bIsReadOnly",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     is_read_only: bool,
-    #[serde(rename = "bIsCompressed", default)]
+    #[serde(
+        rename = "bIsCompressed",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     is_compressed: bool,
-    #[serde(rename = "bIsUnixExecutable", default)]
+    #[serde(
+        rename = "bIsUnixExecutable",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     is_unix_executable: bool,
-    #[serde(rename = "InstallTags", default)]
+    #[serde(
+        rename = "InstallTags",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     install_tags: Vec<String>,
-    #[serde(rename = "FileChunkParts", default)]
+    #[serde(
+        rename = "FileChunkParts",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     file_chunk_parts: Vec<RawJsonChunkPart>,
 }
 
