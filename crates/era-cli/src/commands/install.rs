@@ -93,7 +93,7 @@ pub async fn cmd_repair(ctx: &mut AppContext, args: RepairArgs) -> Result<()> {
     cmd_install(ctx, install_args).await
 }
 
-pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> {
+pub async fn cmd_install(ctx: &mut AppContext, mut args: InstallArgs) -> Result<()> {
     let _ops_lock = if !args.dry_run {
         Some(ctx.acquire_ops_lock()?)
     } else {
@@ -139,6 +139,8 @@ pub async fn cmd_install(ctx: &mut AppContext, args: InstallArgs) -> Result<()> 
     } else {
         None
     };
+
+    args.install_tag = resolve_install_tags(&args.install_tag, target.installed.as_ref());
 
     let build_id = prepared.manifest.meta.effective_build_id();
     let resumed_chunks = if args.force || repair {
@@ -685,6 +687,16 @@ async fn run_download_with_progress(
     }
 }
 
+fn resolve_install_tags(cli_tags: &[String], installed: Option<&InstalledGame>) -> Vec<String> {
+    if cli_tags.is_empty() {
+        installed
+            .map(|ig| ig.install_tags.clone())
+            .unwrap_or_default()
+    } else {
+        cli_tags.to_vec()
+    }
+}
+
 fn commit_installed_game(
     ctx: &mut AppContext,
     target: &ResolvedInstallTarget,
@@ -1032,5 +1044,46 @@ async fn load_uri_bytes(uri: &str, timeout: Duration) -> Result<Vec<u8>> {
             );
         }
         Ok(std::fs::read(uri)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_install_tags_inherits_saved_tags_unless_overridden() {
+        let installed = InstalledGame {
+            app_name: "Demo".into(),
+            title: "Demo".into(),
+            platform: "Windows".into(),
+            version: "1.0".into(),
+            install_path: PathBuf::from("/tmp/demo"),
+            executable: "game.exe".into(),
+            launch_params: String::new(),
+            install_size: 100,
+            install_tags: vec!["core".into(), "lang_en".into()],
+            is_dlc: false,
+            can_run_offline: true,
+            requires_ot: false,
+            save_path: None,
+            manifest_file: "demo.manifest".into(),
+            base_urls: vec![],
+            needs_verification: false,
+            installed_at: Utc::now(),
+        };
+
+        // Update/repair without CLI tags inherits saved tags.
+        assert_eq!(
+            resolve_install_tags(&[], Some(&installed)),
+            vec!["core".to_string(), "lang_en".to_string()]
+        );
+        // Explicit CLI tags override saved tags.
+        assert_eq!(
+            resolve_install_tags(&["hd_pack".to_string()], Some(&installed)),
+            vec!["hd_pack".to_string()]
+        );
+        // Fresh install without CLI tags remains empty.
+        assert!(resolve_install_tags(&[], None).is_empty());
     }
 }

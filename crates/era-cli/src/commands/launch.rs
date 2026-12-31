@@ -75,10 +75,12 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
             ig.install_path.display()
         );
     }
-    let working_dir = exe_path
+    let launch_install = strip_windows_verbatim_prefix(canon_install);
+    let launch_exe = strip_windows_verbatim_prefix(canon_exe);
+    let working_dir = launch_exe
         .parent()
         .map(PathBuf::from)
-        .unwrap_or_else(|| ig.install_path.clone());
+        .unwrap_or_else(|| launch_install.clone());
 
     // Build wrapper + Wine prefix command cleanly.
     let mut command_prefix = Vec::new();
@@ -87,9 +89,8 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
         .as_deref()
         .or(game_cfg.wrapper.as_deref())
         .or(defaults.wrapper.as_deref())
-        && let Some(parts) = shlex::split(wrapper)
     {
-        command_prefix.extend(parts);
+        command_prefix.extend(split_command_line(wrapper));
     }
 
     let is_windows_binary = ig.platform.eq_ignore_ascii_case("Windows");
@@ -225,9 +226,9 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
 
     let plan = ResolvedLaunchPlan {
         app_name: app_name.clone(),
-        game_directory: ig.install_path.clone(),
+        game_directory: launch_install,
         working_directory: working_dir,
-        executable: exe_path,
+        executable: launch_exe,
         command_prefix,
         game_args,
         epic_args,
@@ -265,21 +266,21 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
     }
 
     // Run optional pre-launch command cleanly without shell injection.
-    if let Some(pre_cmd) = &plan.pre_launch_command
-        && let Some(parts) = shlex::split(pre_cmd)
-        && let Some((prog, rest)) = parts.split_first()
-    {
-        info!(command = %pre_cmd, "Running pre-launch command");
-        let mut child = Command::new(prog)
-            .args(rest)
-            .current_dir(&plan.working_directory)
-            .envs(&plan.env)
-            .spawn()
-            .with_context(|| format!("Failed to spawn pre-launch command '{pre_cmd}'"))?;
-        if plan.pre_launch_wait {
-            let status = child.wait()?;
-            if !status.success() {
-                warn!(%status, "Pre-launch command exited with non-zero status");
+    if let Some(pre_cmd) = &plan.pre_launch_command {
+        let parts = split_command_line(pre_cmd);
+        if let Some((prog, rest)) = parts.split_first() {
+            info!(command = %pre_cmd, "Running pre-launch command");
+            let mut child = Command::new(prog)
+                .args(rest)
+                .current_dir(&plan.working_directory)
+                .envs(&plan.env)
+                .spawn()
+                .with_context(|| format!("Failed to spawn pre-launch command '{pre_cmd}'"))?;
+            if plan.pre_launch_wait {
+                let status = child.wait()?;
+                if !status.success() {
+                    warn!(%status, "Pre-launch command exited with non-zero status");
+                }
             }
         }
     }
@@ -297,6 +298,36 @@ pub async fn cmd_launch(ctx: &mut AppContext, args: LaunchArgs) -> Result<()> {
         bail!("Game process exited with {status}");
     }
     Ok(())
+}
+
+/// Splits a configured command string (`wrapper` or `pre_launch_command`) into argv tokens.
+/// Uses POSIX shell splitting on Unix and backslash-preserving splitting on Windows.
+pub(crate) fn split_command_line(input: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        split_game_args(input)
+    }
+    #[cfg(not(windows))]
+    {
+        shlex::split(input).unwrap_or_else(|| split_game_args(input))
+    }
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 
 /// Splits game command-line arguments on whitespace while respecting double/single quotes
@@ -377,6 +408,15 @@ mod tests {
                 r"-path=C:\My Games\Test",
                 "-windowed",
             ]
+        );
+    }
+
+    #[test]
+    fn split_command_line_handles_wrapper_args_and_quotes() {
+        let parts = split_command_line(r#"gamemoderun mangohud --config "my dir/cfg.conf""#);
+        assert_eq!(
+            parts,
+            vec!["gamemoderun", "mangohud", "--config", "my dir/cfg.conf"]
         );
     }
 }

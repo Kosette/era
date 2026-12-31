@@ -20,7 +20,7 @@ use tracing::{info, warn};
 use crate::cli::SyncSavesArgs;
 use crate::context::AppContext;
 
-use super::package::{SavePackageRequest, package_savegame_blobs};
+use super::package::{SavePackageRequest, package_savegame_blobs, should_include_save_file};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum SaveSyncState {
@@ -73,9 +73,25 @@ pub async fn cmd_sync_saves(ctx: &mut AppContext, args: SyncSavesArgs) -> Result
             let _ = ctx.db.set_save_path(&ig.app_name, sp);
         }
 
+        let include_filters = if args.disable_filters {
+            &[][..]
+        } else {
+            &lg.cloud_include[..]
+        };
+        let exclude_filters = if args.disable_filters {
+            &[][..]
+        } else {
+            &lg.cloud_exclude[..]
+        };
+
         let resp = client.get_cloud_saves(Some(&ig.app_name), false).await?;
         let latest_remote = find_latest_save_manifest(&resp.files);
-        let (state, local_dt, remote_dt) = compute_save_state(&save_dir, latest_remote.as_ref());
+        let (state, local_dt, remote_dt) = compute_save_state(
+            &save_dir,
+            latest_remote.as_ref(),
+            include_filters,
+            exclude_filters,
+        );
 
         println!("=== Cloud Saves: {} ({}) ===", ig.title, ig.app_name);
         println!("  Save path: {}", save_dir.display());
@@ -266,8 +282,10 @@ fn parse_manifest_timestamp(remote_path: &str) -> Option<DateTime<Utc>> {
 pub fn compute_save_state(
     save_dir: &Path,
     remote: Option<&(String, String, DateTime<Utc>)>,
+    include_filters: &[String],
+    exclude_filters: &[String],
 ) -> (SaveSyncState, Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
-    let local_dt = latest_mtime_in_dir(save_dir);
+    let local_dt = latest_mtime_in_dir(save_dir, include_filters, exclude_filters);
     let remote_dt = remote.map(|r| r.2);
 
     match (local_dt, remote_dt) {
@@ -286,7 +304,11 @@ pub fn compute_save_state(
     }
 }
 
-fn latest_mtime_in_dir(dir: &Path) -> Option<DateTime<Utc>> {
+fn latest_mtime_in_dir(
+    dir: &Path,
+    include_filters: &[String],
+    exclude_filters: &[String],
+) -> Option<DateTime<Utc>> {
     if !dir.is_dir() {
         return None;
     }
@@ -306,13 +328,21 @@ fn latest_mtime_in_dir(dir: &Path) -> Option<DateTime<Utc>> {
             let p = entry.path();
             if ty.is_dir() {
                 stack.push(p);
-            } else if ty.is_file()
-                && let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-                && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
-            {
-                let dt = DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())?;
-                if latest.map(|l| dt > l).unwrap_or(true) {
+            } else if ty.is_file() {
+                let Ok(rel_path) = p.strip_prefix(dir) else {
+                    continue;
+                };
+                let rel = rel_path.to_string_lossy().replace('\\', "/");
+                if !should_include_save_file(&rel, include_filters, exclude_filters) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata()
+                    && let Ok(modified) = meta.modified()
+                    && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+                    && let Some(dt) =
+                        DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())
+                    && latest.map(|l| dt > l).unwrap_or(true)
+                {
                     latest = Some(dt);
                 }
             }
@@ -517,4 +547,41 @@ async fn upload_single_save(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn compute_save_state_respects_include_and_exclude_filters() {
+        let dir = TempDir::new().unwrap();
+        // Write only a debug log file that should be excluded by filters.
+        fs::write(dir.path().join("debug.log"), b"log line").unwrap();
+
+        let remote_time = Utc::now() - Duration::hours(1);
+        let remote = (
+            "savesync/acc/App/manifests/2026.01.01-00.00.00.manifest".to_string(),
+            "https://example.invalid/manifest".to_string(),
+            remote_time,
+        );
+        let include = vec!["*.sav".to_string()];
+        let exclude = vec!["*.log".to_string()];
+
+        // Because no `.sav` file exists locally, local_dt must be None -> RemoteNewer!
+        let (state, local_dt, _) =
+            compute_save_state(dir.path(), Some(&remote), &include, &exclude);
+        assert_eq!(state, SaveSyncState::RemoteNewer);
+        assert!(local_dt.is_none());
+
+        // Once a matching `.sav` file is written now, local_dt becomes Some(now) -> LocalNewer!
+        fs::write(dir.path().join("slot1.sav"), b"save payload").unwrap();
+        let (state2, local_dt2, _) =
+            compute_save_state(dir.path(), Some(&remote), &include, &exclude);
+        assert_eq!(state2, SaveSyncState::LocalNewer);
+        assert!(local_dt2.is_some());
+    }
 }

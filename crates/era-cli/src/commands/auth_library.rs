@@ -323,6 +323,13 @@ pub async fn cmd_info(ctx: &mut AppContext, args: InfoArgs) -> Result<()> {
             }))?
         );
     } else {
+        if lib_game.is_none() && manifest.is_none() && installed.is_none() {
+            bail!(
+                "No library, manifest, or installation information found for '{}' on platform '{}'. Run `era list --refresh` or pass a local .manifest file.",
+                app_name,
+                platform
+            );
+        }
         if let Some(g) = &lib_game {
             println!("Title:        {}", g.title);
             println!("App Name:     {}", g.app_name);

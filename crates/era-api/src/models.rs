@@ -216,15 +216,6 @@ impl CatalogItem {
         self.attr("AdditionalCommandLine")
     }
 
-    pub fn cloud_save_folder(&self, platform: &str) -> Option<&str> {
-        if platform.eq_ignore_ascii_case("Mac") {
-            self.attr("CloudSaveFolder_MAC")
-                .or_else(|| self.attr("CloudSaveFolder"))
-        } else {
-            self.attr("CloudSaveFolder")
-        }
-    }
-
     pub fn cloud_include_list(&self) -> Vec<String> {
         self.attr("CloudIncludeList")
             .map(|s| {

@@ -7,6 +7,47 @@ use crate::error::{ManifestError, Result};
 
 const MAX_PATH_COMPONENTS: usize = 128;
 
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    match upper.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        s if s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) => {
+            matches!(s.as_bytes()[3], b'1'..=b'9')
+        }
+        _ => false,
+    }
+}
+
+fn validate_path_segment(raw: &str, segment: &str) -> Result<()> {
+    if segment
+        .bytes()
+        .any(|b| matches!(b, b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*'))
+    {
+        return Err(ManifestError::UnsafePath {
+            path: raw.to_string(),
+            reason: "path segment contains forbidden Windows character or ADS separator",
+        });
+    }
+    if segment.ends_with('.') || segment.ends_with(' ') {
+        return Err(ManifestError::UnsafePath {
+            path: raw.to_string(),
+            reason: "path segment ends with trailing dot or space",
+        });
+    }
+    if is_windows_reserved_name(segment) {
+        return Err(ManifestError::UnsafePath {
+            path: raw.to_string(),
+            reason: "Windows reserved device name is forbidden",
+        });
+    }
+    Ok(())
+}
+
 /// Validates and normalizes a relative path coming from an untrusted manifest
 /// (game manifest, delta manifest, or cloud save manifest).
 ///
@@ -14,6 +55,8 @@ const MAX_PATH_COMPONENTS: usize = 128;
 /// - No null bytes or ASCII control characters
 /// - Always relative (no leading `/`, `\`, UNC prefix, or Windows drive `C:`)
 /// - Contains no `..` traversal components
+/// - No Windows ADS (`:`), reserved device names (`CON`, `NUL`, `COM1`..`9`, `LPT1`..`9`),
+///   illegal filename characters (`< > : " | ? *`), or trailing dots/spaces
 /// - Non-empty normalized path
 pub fn validate_relative_path(raw: &str) -> Result<PathBuf> {
     if raw.is_empty() {
@@ -62,13 +105,7 @@ pub fn validate_relative_path(raw: &str) -> Result<PathBuf> {
                 reason: "parent directory traversal ('..') is forbidden",
             });
         }
-        // Reject Windows drive prefixes embedded as first component just in case.
-        if depth == 0 && segment.contains(':') && segment.as_bytes().get(1) == Some(&b':') {
-            return Err(ManifestError::UnsafePath {
-                path: raw.to_string(),
-                reason: "drive-letter component is forbidden",
-            });
-        }
+        validate_path_segment(raw, segment)?;
         depth += 1;
         if depth > MAX_PATH_COMPONENTS {
             return Err(ManifestError::UnsafePath {
@@ -158,7 +195,14 @@ pub fn validate_symlink_target(link_rel: &Path, target: &str) -> Result<PathBuf>
                 });
             }
         } else {
+            validate_path_segment(target, seg)?;
             stack.push(seg);
+            if stack.len() > MAX_PATH_COMPONENTS {
+                return Err(ManifestError::UnsafePath {
+                    path: target.to_string(),
+                    reason: "symlink target nesting exceeds safety limit",
+                });
+            }
         }
     }
 
@@ -179,6 +223,8 @@ pub fn sanitize_filename_component(input: &str) -> String {
     let trimmed = out.trim_matches('.');
     if trimmed.is_empty() {
         "unnamed".to_string()
+    } else if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
     }
@@ -222,5 +268,36 @@ mod tests {
         assert!(validate_symlink_target(link, "../Resources/real_bin").is_ok());
         assert!(validate_symlink_target(link, "../../../../etc/passwd").is_err());
         assert!(validate_symlink_target(link, "/usr/bin/sh").is_err());
+    }
+
+    #[test]
+    fn rejects_windows_ads_reserved_names_illegal_chars_and_trailing_dots_spaces() {
+        // NTFS Alternate Data Streams & embedded colons
+        assert!(validate_relative_path("dir/game.exe:evil").is_err());
+        assert!(validate_relative_path("file.txt:$DATA").is_err());
+        // Reserved Windows DOS device names (with and without extensions)
+        assert!(validate_relative_path("CON").is_err());
+        assert!(validate_relative_path("sub/nul.pak").is_err());
+        assert!(validate_relative_path("sub/COM1.dat").is_err());
+        assert!(validate_relative_path("dir/lpt9").is_err());
+        // Illegal Windows characters
+        assert!(validate_relative_path("dir/bad<name>.txt").is_err());
+        assert!(validate_relative_path("dir/bad*glob.txt").is_err());
+        assert!(validate_relative_path("dir/bad|pipe.txt").is_err());
+        assert!(validate_relative_path("dir/bad?q.txt").is_err());
+        assert!(validate_relative_path("dir/bad\"quote.txt").is_err());
+        // Trailing dots or spaces
+        assert!(validate_relative_path("dir./file.txt").is_err());
+        assert!(validate_relative_path("dir/file.txt ").is_err());
+        assert!(validate_relative_path("dir/file.").is_err());
+        // Symlink targets also reject Windows-unsafe segments
+        let link = Path::new("dir/sub/link");
+        assert!(validate_symlink_target(link, "../NUL.txt").is_err());
+        assert!(validate_symlink_target(link, "../target:ads").is_err());
+        assert!(validate_symlink_target(link, "../target.").is_err());
+        // Filename sanitizer avoids Windows reserved names
+        assert_eq!(sanitize_filename_component("CON"), "_CON");
+        assert_eq!(sanitize_filename_component("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename_component("normal_game"), "normal_game");
     }
 }

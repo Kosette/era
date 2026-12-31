@@ -310,4 +310,90 @@ mod tests {
         let err = Manifest::parse(&encoded).unwrap_err();
         assert!(matches!(err, ManifestError::TruncatedData { .. }));
     }
+
+    #[test]
+    fn malformed_section_sizes_rejected_without_underflow_or_oom() {
+        let mut m = Manifest::default();
+        m.meta.app_name = "SectionGuard".into();
+        m.meta.build_version = "1.0".into();
+        let mut base = m.to_bytes(false).unwrap();
+        let header_size = u32::from_le_bytes(base[4..8].try_into().unwrap()) as usize;
+        // Zero header_sha so parser section guards are exercised directly.
+        base[16..36].fill(0);
+
+        let body_orig = base[header_size..].to_vec();
+        let meta_size = u32::from_le_bytes(body_orig[0..4].try_into().unwrap()) as usize;
+        let cdl_size =
+            u32::from_le_bytes(body_orig[meta_size..meta_size + 4].try_into().unwrap()) as usize;
+        let fml_off = meta_size + cdl_size;
+        let fml_size =
+            u32::from_le_bytes(body_orig[fml_off..fml_off + 4].try_into().unwrap()) as usize;
+        let cf_off = fml_off + fml_size;
+
+        // Every section with size 0 (< 4) or size 4 (empty payload) must return Err cleanly.
+        for &(off, bad_size) in &[
+            (0usize, 0u32),
+            (0, 4),
+            (meta_size, 0),
+            (meta_size, 4),
+            (fml_off, 0),
+            (fml_off, 4),
+            (cf_off, 0),
+            (cf_off, 4),
+        ] {
+            let mut crafted = base.clone();
+            crafted[header_size + off..header_size + off + 4]
+                .copy_from_slice(&bad_size.to_le_bytes());
+            let err = Manifest::parse(&crafted).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ManifestError::BoundsError { .. } | ManifestError::TruncatedData { .. }
+                ),
+                "unexpected error for off={off}, bad_size={bad_size}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_diff_detects_symlink_target_and_flag_changes() {
+        let mut old = Manifest::default();
+        old.files.push(FileManifest {
+            filename: "bin/link".into(),
+            symlink_target: "../lib/a.so".into(),
+            sha_hash: [0u8; 20],
+            ..Default::default()
+        });
+        old.files.push(FileManifest {
+            filename: "bin/tool".into(),
+            sha_hash: [0x11; 20],
+            file_size: 128,
+            flags: 0,
+            ..Default::default()
+        });
+
+        let mut new = old.clone();
+        new.files[0].symlink_target = "../lib/b.so".into();
+        new.files[1].flags = FILE_FLAG_EXECUTABLE;
+
+        let diff = ManifestComparison::diff(&new, Some(&old));
+        assert!(diff.changed.contains("bin/link"));
+        assert!(diff.changed.contains("bin/tool"));
+        assert!(diff.unchanged.is_empty());
+    }
+
+    #[test]
+    fn json_manifest_with_utf8_bom_and_whitespace_parses() {
+        let mut raw = vec![0xEF, 0xBB, 0xBF, b' ', b'\n', b'\t'];
+        raw.extend_from_slice(
+            br#"{
+                "ManifestFileVersion": "013000000000",
+                "AppNameString": "BomGame",
+                "BuildVersionString": "1.0",
+                "FileManifestList": []
+            }"#,
+        );
+        let parsed = Manifest::parse(&raw).unwrap();
+        assert_eq!(parsed.meta.app_name, "BomGame");
+    }
 }

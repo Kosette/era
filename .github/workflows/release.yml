@@ -79,6 +79,10 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
+      - name: Run workspace tests (Windows)
+        if: matrix.archive == 'zip'
+        run: cargo test --workspace --locked
+
       - name: Build release binary
         run: cargo build --release --locked --package era-cli --target ${{ matrix.target }}
 
@@ -91,8 +95,7 @@ jobs:
           PKG="era-${TAG}-${{ matrix.target }}"
           mkdir -p "staging/${PKG}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "staging/${PKG}/"
-          cp README.md "staging/${PKG}/"
-          if [ -f LICENSE ]; then cp LICENSE "staging/${PKG}/"; fi
+          cp README.md LICENSE-MIT LICENSE-APACHE "staging/${PKG}/"
           mkdir -p dist
           tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
 
@@ -105,8 +108,7 @@ jobs:
           $Pkg = "era-$Tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "staging/$Pkg", "dist" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "staging/$Pkg/"
-          Copy-Item "README.md" "staging/$Pkg/"
-          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "staging/$Pkg/" }
+          Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" "staging/$Pkg/"
           Compress-Archive -Path "staging/$Pkg" -DestinationPath "dist/$Pkg.zip" -Force
 
       - name: Upload target artifact

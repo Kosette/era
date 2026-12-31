@@ -214,4 +214,43 @@ mod tests {
         let reloaded = EraConfig::load(&cfg_path).unwrap();
         assert_eq!(reloaded.general.disk_mode, DiskModeConfig::Hdd);
     }
+
+    #[test]
+    fn orphan_resume_cleanup_preserves_in_progress_update_and_fresh_install() {
+        let dir = TempDir::new().unwrap();
+        let paths = EraPaths::resolve(Some(dir.path())).unwrap();
+        paths.ensure_dirs().unwrap();
+        let mut db = StateDb::open(&paths.db_file).unwrap();
+
+        // AppA already installed at build_v1, with a leftover resume row for build_v1
+        // AND an active interrupted update targeting build_v2.
+        db.record_resumed_chunks("AppA", "build_v1", &["old_chunk".into()])
+            .unwrap();
+        db.record_resumed_chunks("AppA", "build_v2", &["update_chunk".into()])
+            .unwrap();
+        // AppB is an uninstalled fresh download in progress.
+        db.record_resumed_chunks("AppB", "build_1", &["fresh_chunk".into()])
+            .unwrap();
+
+        let installed_builds = vec![("AppA".to_string(), "build_v1".to_string())];
+        assert_eq!(db.count_orphan_resume(&installed_builds).unwrap(), 1);
+        assert_eq!(db.clear_orphan_resume(&installed_builds).unwrap(), 1);
+
+        // Old completed build_v1 record removed; build_v2 update and AppB fresh install intact!
+        assert!(
+            db.load_resumed_chunks("AppA", "build_v1")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.load_resumed_chunks("AppA", "build_v2")
+                .unwrap()
+                .contains("update_chunk")
+        );
+        assert!(
+            db.load_resumed_chunks("AppB", "build_1")
+                .unwrap()
+                .contains("fresh_chunk")
+        );
+    }
 }

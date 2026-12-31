@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use era_manifest::{Manifest, ManifestError, validate_relative_path};
+use era_manifest::{Manifest, ManifestError, validate_relative_path, validate_symlink_target};
 use tracing::{debug, warn};
 
 use crate::error::{DownloaderError, Result};
@@ -339,24 +339,64 @@ fn is_cross_device(err: &std::io::Error) -> bool {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
+    copy_dir_recursive_inner(src, src, dst)
+}
+
+fn copy_dir_recursive_inner(src_root: &Path, cur_src: &Path, cur_dst: &Path) -> Result<()> {
+    fs::create_dir_all(cur_dst)?;
+    for entry in fs::read_dir(cur_src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
-        let dst_path = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &dst_path)?;
-        } else if ty.is_symlink() {
-            let target = fs::read_link(entry.path())?;
+        let src_path = entry.path();
+        let dst_path = cur_dst.join(entry.file_name());
+        if ty.is_symlink() {
+            let raw_target = fs::read_link(&src_path)?;
+            let rel_link =
+                src_path
+                    .strip_prefix(src_root)
+                    .map_err(|_| ManifestError::UnsafePath {
+                        path: src_path.display().to_string(),
+                        reason: "symlink path outside source directory",
+                    })?;
+            let target_str = raw_target
+                .to_str()
+                .ok_or_else(|| ManifestError::UnsafePath {
+                    path: raw_target.display().to_string(),
+                    reason: "non-UTF-8 symlink target",
+                })?;
+            let validated_target = validate_symlink_target(rel_link, target_str)?;
+
             #[cfg(unix)]
-            std::os::unix::fs::symlink(target, &dst_path)?;
+            std::os::unix::fs::symlink(&validated_target, &dst_path)?;
+
             #[cfg(windows)]
             {
-                let _ = target;
-                fs::copy(entry.path(), &dst_path)?;
+                let win_target =
+                    PathBuf::from(validated_target.to_string_lossy().replace('/', "\\"));
+                let is_dir_link = fs::metadata(&src_path).map(|m| m.is_dir()).unwrap_or(false);
+                let res = if is_dir_link {
+                    std::os::windows::fs::symlink_dir(&win_target, &dst_path)
+                } else {
+                    std::os::windows::fs::symlink_file(&win_target, &dst_path)
+                };
+                if let Err(e) = res {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "failed to recreate Windows symlink '{}' -> '{}' during move: {e} (enable Windows Developer Mode or run as Administrator)",
+                            dst_path.display(),
+                            win_target.display()
+                        ),
+                    )
+                    .into());
+                }
             }
+        } else if ty.is_dir() {
+            copy_dir_recursive_inner(src_root, &src_path, &dst_path)?;
+        } else if ty.is_file() {
+            fs::copy(&src_path, &dst_path)?;
         } else {
-            fs::copy(entry.path(), &dst_path)?;
+            warn!(path = %src_path.display(), "Skipping non-regular filesystem entry during move");
         }
     }
     Ok(())
@@ -380,5 +420,37 @@ mod tests {
     #[test]
     fn check_free_space_handles_nonexistent_relative_path() {
         assert!(check_free_space(Path::new("nonexistent_rel_a/b/c"), 1).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_preserves_contained_symlink_and_rejects_escape() {
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+
+        let src = tmp.path().join("src_ok");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(src.join("lib")).unwrap();
+        fs::write(src.join("lib/real.so"), b"elf").unwrap();
+        std::os::unix::fs::symlink("../lib/real.so", src.join("bin/link.so")).unwrap();
+
+        let dst = tmp.path().join("dst_ok");
+        copy_dir_recursive(&src, &dst).unwrap();
+        assert_eq!(
+            fs::read_link(dst.join("bin/link.so")).unwrap(),
+            PathBuf::from("../lib/real.so")
+        );
+
+        // Escaping symlink must be rejected without copying outside data.
+        let bad_src = tmp.path().join("src_bad");
+        fs::create_dir_all(&bad_src).unwrap();
+        std::os::unix::fs::symlink("../outside.txt", bad_src.join("escape.txt")).unwrap();
+        let bad_dst = tmp.path().join("dst_bad");
+        let err = copy_dir_recursive(&bad_src, &bad_dst).unwrap_err();
+        assert!(matches!(
+            err,
+            DownloaderError::Manifest(ManifestError::UnsafePath { .. })
+        ));
     }
 }

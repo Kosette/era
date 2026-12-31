@@ -64,7 +64,7 @@ pub enum Command {
     /// Verify and repair missing or corrupted game files
     Repair(RepairArgs),
 
-    /// Verify integrity of a locally installed game in parallel
+    /// Verify integrity of a locally installed game
     Verify(VerifyArgs),
 
     /// Import an already-installed game directory into era
@@ -418,7 +418,7 @@ pub struct LaunchArgs {
     #[arg(long)]
     pub override_exe: Option<String>,
 
-    /// Print resolved launch command & environment without executing
+    /// Print resolved launch command & environment without executing (also implied by --json)
     #[arg(long)]
     pub dry_run: bool,
 
@@ -538,6 +538,6 @@ pub enum ConfigAction {
     Path,
     /// Show current parsed config.toml
     Show,
-    /// Write default config.toml if missing
+    /// Write or normalize config.toml with current settings and defaults
     Init,
 }

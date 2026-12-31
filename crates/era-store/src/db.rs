@@ -267,20 +267,6 @@ impl StateDb {
             .optional()?)
     }
 
-    pub fn get_library_game_any_platform(&self, app_name: &str) -> Result<Option<LibraryGame>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT app_name, platform, title, namespace, catalog_item_id, is_dlc,
-                    build_version, folder_name, can_run_offline, requires_ot,
-                    cloud_save_folder, cloud_save_folder_mac, cloud_include_json,
-                    cloud_exclude_json, additional_cmd, third_party_store,
-                    main_game_item_id, base_urls_json, updated_at
-             FROM library_games WHERE LOWER(app_name) = LOWER(?1) LIMIT 1",
-        )?;
-        Ok(stmt
-            .query_row(params![app_name], row_to_library_game)
-            .optional()?)
-    }
-
     pub fn upsert_installed_game(&self, g: &InstalledGame) -> Result<()> {
         self.conn.execute(
             "INSERT INTO installed_games (
@@ -444,26 +430,46 @@ impl StateDb {
         Ok(())
     }
 
-    /// Counts resume journal rows belonging to apps already marked installed.
-    pub fn count_orphan_resume(&self) -> Result<usize> {
-        let count: i64 = self.conn.query_row(
+    /// Counts resume journal rows matching already-installed `(app_name, build_id)` pairs.
+    /// In-progress fresh installs and interrupted updates targeting a newer `build_id` are preserved.
+    pub fn count_orphan_resume(&self, installed_builds: &[(String, String)]) -> Result<usize> {
+        let mut total = 0usize;
+        let mut stmt = self.conn.prepare(
             "SELECT COUNT(*) FROM download_resume
-             WHERE LOWER(app_name) IN (SELECT LOWER(app_name) FROM installed_games)",
-            [],
-            |r| r.get(0),
+             WHERE LOWER(app_name) = LOWER(?1) AND build_id = ?2",
         )?;
-        Ok(count.max(0) as usize)
+        for (app_name, build_id) in installed_builds {
+            if build_id.is_empty() {
+                continue;
+            }
+            let c: i64 = stmt.query_row(params![app_name, build_id], |r| r.get(0))?;
+            total += c.max(0) as usize;
+        }
+        Ok(total)
     }
 
-    /// Deletes stale resume journal rows for apps already marked installed,
-    /// preserving in-progress downloads for not-yet-installed apps.
-    pub fn clear_orphan_resume(&self) -> Result<usize> {
-        let rows = self.conn.execute(
-            "DELETE FROM download_resume
-             WHERE LOWER(app_name) IN (SELECT LOWER(app_name) FROM installed_games)",
-            [],
-        )?;
-        Ok(rows)
+    /// Deletes stale resume journal rows matching already-installed `(app_name, build_id)` pairs,
+    /// preserving in-progress fresh installs and interrupted updates targeting a newer `build_id`.
+    pub fn clear_orphan_resume(&mut self, installed_builds: &[(String, String)]) -> Result<usize> {
+        if installed_builds.is_empty() {
+            return Ok(0);
+        }
+        let mut total = 0usize;
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM download_resume
+                 WHERE LOWER(app_name) = LOWER(?1) AND build_id = ?2",
+            )?;
+            for (app_name, build_id) in installed_builds {
+                if build_id.is_empty() {
+                    continue;
+                }
+                total += stmt.execute(params![app_name, build_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(total)
     }
 
     /// Counts all resume journal rows across all apps.

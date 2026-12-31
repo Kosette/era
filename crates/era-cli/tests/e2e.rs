@@ -363,15 +363,22 @@ async fn cli_cleanup_preserves_active_and_removes_stale_files() {
         .unwrap();
     assert!(inst.status.success());
 
-    // Create stale manifest, leftover tmp file, an orphaned resume record (for installed CleanDemo),
+    // Create stale manifest, leftover tmp file, an orphaned resume record (matching CleanDemo's
+    // installed build_id), an in-progress update resume record (for CleanDemo's next build),
     // and an active in-progress resume record (for uninstalled PendingGame).
+    let installed_build_id = Manifest::parse(&manifest_bytes)
+        .unwrap()
+        .meta
+        .effective_build_id();
     let stale_manifest = data_dir.join("manifests/OldGame_Windows_0.9.manifest");
     std::fs::write(&stale_manifest, b"stale_manifest_bytes").unwrap();
     let tmp_ovt = data_dir.join("tmp/leftover.ovt");
     std::fs::write(&tmp_ovt, b"old_token").unwrap();
 
     let mut db = era_store::StateDb::open(&data_dir.join("state.db")).unwrap();
-    db.record_resumed_chunks("CleanDemo", "b1", &["chunk-stale".into()])
+    db.record_resumed_chunks("CleanDemo", &installed_build_id, &["chunk-stale".into()])
+        .unwrap();
+    db.record_resumed_chunks("CleanDemo", "next-build-v2", &["chunk-update".into()])
         .unwrap();
     db.record_resumed_chunks("PendingGame", "b2", &["chunk-active".into()])
         .unwrap();
@@ -416,14 +423,20 @@ async fn cli_cleanup_preserves_active_and_removes_stale_files() {
     assert!(!tmp_ovt.exists());
     assert!(stale_manifest.exists());
 
-    // Active resume record for PendingGame MUST still be intact!
+    // Active resume records for PendingGame AND CleanDemo's in-progress update MUST still be intact!
     let db = era_store::StateDb::open(&data_dir.join("state.db")).unwrap();
     assert_eq!(
         db.load_resumed_chunks("PendingGame", "b2").unwrap().len(),
         1
     );
+    assert_eq!(
+        db.load_resumed_chunks("CleanDemo", "next-build-v2")
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(
-        db.load_resumed_chunks("CleanDemo", "b1")
+        db.load_resumed_chunks("CleanDemo", &installed_build_id)
             .unwrap()
             .is_empty()
     );
@@ -444,12 +457,17 @@ async fn cli_cleanup_preserves_active_and_removes_stale_files() {
     assert!(full.status.success());
     let full_json: serde_json::Value = serde_json::from_slice(&full.stdout).unwrap();
     assert_eq!(full_json["stale_manifests_removed"], 1);
-    assert_eq!(full_json["resume_entries_removed"], 1);
+    assert_eq!(full_json["resume_entries_removed"], 2);
     assert!(!stale_manifest.exists());
 
     let db = era_store::StateDb::open(&data_dir.join("state.db")).unwrap();
     assert!(
         db.load_resumed_chunks("PendingGame", "b2")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.load_resumed_chunks("CleanDemo", "next-build-v2")
             .unwrap()
             .is_empty()
     );

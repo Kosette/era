@@ -214,8 +214,14 @@ impl Default for Manifest {
 impl Manifest {
     /// Auto-detects binary vs legacy JSON manifest and parses it.
     pub fn parse(raw: &[u8]) -> Result<Self> {
-        if raw.first() == Some(&b'{') {
-            crate::json::parse_json_manifest(raw)
+        let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+        let first_non_ws = trimmed
+            .iter()
+            .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .map(|idx| &trimmed[idx..])
+            .unwrap_or(trimmed);
+        if first_non_ws.first() == Some(&b'{') {
+            crate::json::parse_json_manifest(first_non_ws)
         } else {
             Self::parse_binary(raw)
         }
@@ -351,11 +357,7 @@ impl Manifest {
         self.meta.launch_exe = read_fstring(&plain, &mut p)?;
         self.meta.launch_command = read_fstring(&plain, &mut p)?;
         let prereq_count = read_u32_le(&plain, &mut p, "encrypted prereq_count")? as usize;
-        if prereq_count > MAX_SAFE_ELEMENT_COUNT {
-            return Err(ManifestError::BoundsError {
-                context: "encrypted prereq_count",
-            });
-        }
+        validate_count(prereq_count, plain.len() - p, 4, "encrypted prereq_count")?;
         let mut prereq_ids = Vec::with_capacity(prereq_count);
         for _ in 0..prereq_count {
             prereq_ids.push(read_fstring(&plain, &mut p)?);
@@ -516,15 +518,16 @@ impl ManifestComparison {
             return comp;
         };
 
-        let mut old_hashes: HashMap<&str, [u8; 20]> = old
-            .files
-            .iter()
-            .map(|f| (f.filename.as_str(), f.sha_hash))
-            .collect();
+        let mut old_files: HashMap<&str, &FileManifest> =
+            old.files.iter().map(|f| (f.filename.as_str(), f)).collect();
 
         for f in &new_manifest.files {
-            if let Some(old_hash) = old_hashes.remove(f.filename.as_str()) {
-                if old_hash == f.sha_hash {
+            if let Some(old_f) = old_files.remove(f.filename.as_str()) {
+                let same = old_f.sha_hash == f.sha_hash
+                    && old_f.file_size == f.file_size
+                    && old_f.symlink_target == f.symlink_target
+                    && old_f.flags == f.flags;
+                if same {
                     comp.unchanged.insert(f.filename.clone());
                 } else {
                     comp.changed.insert(f.filename.clone());
@@ -534,7 +537,7 @@ impl ManifestComparison {
             }
         }
 
-        for (rem, _) in old_hashes {
+        for (rem, _) in old_files {
             comp.removed.insert(rem.to_string());
         }
 
@@ -542,52 +545,60 @@ impl ManifestComparison {
     }
 }
 
-fn read_meta(buf: &[u8], pos: &mut usize) -> Result<ManifestMeta> {
+/// Reads a 4-byte length-prefixed binary section header (where `size` includes the 4-byte size
+/// field itself), validates `size >= 4` and `start + size <= buf.len()`, advances `*pos` to the
+/// section end, and returns the bounded payload slice `&buf[start + 4..end]`.
+fn read_section<'a>(buf: &'a [u8], pos: &mut usize, context: &'static str) -> Result<&'a [u8]> {
     let start = *pos;
-    let size = read_u32_le(buf, pos, "meta size")? as usize;
-    let end = start.checked_add(size).ok_or(ManifestError::BoundsError {
-        context: "meta end",
-    })?;
-    if end > buf.len() {
-        return Err(ManifestError::TruncatedData {
-            context: "manifest meta section",
-        });
+    let size = read_u32_le(buf, pos, context)? as usize;
+    if size < 4 {
+        return Err(ManifestError::BoundsError { context });
     }
+    let end = start
+        .checked_add(size)
+        .ok_or(ManifestError::BoundsError { context })?;
+    if end > buf.len() {
+        return Err(ManifestError::TruncatedData { context });
+    }
+    *pos = end;
+    Ok(&buf[start + 4..end])
+}
 
-    let data_version = read_u8(buf, pos, "meta data_version")?;
-    let feature_level = read_u32_le(buf, pos, "meta feature_level")?;
-    let is_file_data = read_u8(buf, pos, "meta is_file_data")? == 1;
-    let app_id = read_u32_le(buf, pos, "meta app_id")?;
-    let app_name = read_fstring(buf, pos)?;
-    let build_version = read_fstring(buf, pos)?;
-    let launch_exe = read_fstring(buf, pos)?;
-    let launch_command = read_fstring(buf, pos)?;
+fn read_meta(buf: &[u8], pos: &mut usize) -> Result<ManifestMeta> {
+    let sec = read_section(buf, pos, "manifest meta section")?;
+    let mut spos = 0usize;
 
-    let prereq_count = read_u32_le(buf, pos, "meta prereq_count")? as usize;
-    validate_count(prereq_count, end - *pos, 4, "meta prereq_count")?;
+    let data_version = read_u8(sec, &mut spos, "meta data_version")?;
+    let feature_level = read_u32_le(sec, &mut spos, "meta feature_level")?;
+    let is_file_data = read_u8(sec, &mut spos, "meta is_file_data")? == 1;
+    let app_id = read_u32_le(sec, &mut spos, "meta app_id")?;
+    let app_name = read_fstring(sec, &mut spos)?;
+    let build_version = read_fstring(sec, &mut spos)?;
+    let launch_exe = read_fstring(sec, &mut spos)?;
+    let launch_command = read_fstring(sec, &mut spos)?;
+
+    let prereq_count = read_u32_le(sec, &mut spos, "meta prereq_count")? as usize;
+    validate_count(prereq_count, sec.len() - spos, 4, "meta prereq_count")?;
     let mut prereq_ids = Vec::with_capacity(prereq_count);
     for _ in 0..prereq_count {
-        prereq_ids.push(read_fstring(buf, pos)?);
+        prereq_ids.push(read_fstring(sec, &mut spos)?);
     }
 
-    let prereq_name = read_fstring(buf, pos)?;
-    let prereq_path = read_fstring(buf, pos)?;
-    let prereq_args = read_fstring(buf, pos)?;
+    let prereq_name = read_fstring(sec, &mut spos)?;
+    let prereq_path = read_fstring(sec, &mut spos)?;
+    let prereq_args = read_fstring(sec, &mut spos)?;
 
-    let build_id = if data_version >= 1 && *pos < end {
-        read_fstring(buf, pos)?
+    let build_id = if data_version >= 1 && spos < sec.len() {
+        read_fstring(sec, &mut spos)?
     } else {
         String::new()
     };
 
-    let (uninstall_action_path, uninstall_action_args) = if data_version >= 2 && *pos < end {
-        (read_fstring(buf, pos)?, read_fstring(buf, pos)?)
+    let (uninstall_action_path, uninstall_action_args) = if data_version >= 2 && spos < sec.len() {
+        (read_fstring(sec, &mut spos)?, read_fstring(sec, &mut spos)?)
     } else {
         (String::new(), String::new())
     };
-
-    // Always advance cleanly to declared section end for forward compatibility.
-    *pos = end;
 
     Ok(ManifestMeta {
         data_version,
@@ -656,25 +667,17 @@ fn write_meta(meta: &ManifestMeta, target_version: u32, out: &mut Vec<u8>) {
 }
 
 fn read_cdl(buf: &[u8], pos: &mut usize, feature_level: u32) -> Result<(u8, Vec<ChunkInfo>)> {
-    let start = *pos;
-    let size = read_u32_le(buf, pos, "cdl size")? as usize;
-    let end = start
-        .checked_add(size)
-        .ok_or(ManifestError::BoundsError { context: "cdl end" })?;
-    if end > buf.len() {
-        return Err(ManifestError::TruncatedData {
-            context: "CDL section",
-        });
-    }
+    let sec = read_section(buf, pos, "CDL section")?;
+    let mut spos = 0usize;
 
-    let version = read_u8(buf, pos, "cdl version")?;
-    let count = read_u32_le(buf, pos, "cdl count")? as usize;
-    validate_count(count, end - *pos, 57, "cdl count")?;
+    let version = read_u8(sec, &mut spos, "cdl version")?;
+    let count = read_u32_le(sec, &mut spos, "cdl count")? as usize;
+    validate_count(count, sec.len() - spos, 57, "cdl count")?;
 
     let mut chunks = Vec::with_capacity(count);
     for _ in 0..count {
         chunks.push(ChunkInfo {
-            guid: Guid::from_le_bytes(read_fixed::<16>(buf, pos, "cdl guid")?),
+            guid: Guid::from_le_bytes(read_fixed::<16>(sec, &mut spos, "cdl guid")?),
             rolling_hash: 0,
             sha_hash: [0u8; 20],
             group_num: 0,
@@ -686,38 +689,37 @@ fn read_cdl(buf: &[u8], pos: &mut usize, feature_level: u32) -> Result<(u8, Vec<
         });
     }
     for c in &mut chunks {
-        c.rolling_hash = read_u64_le(buf, pos, "cdl hash")?;
+        c.rolling_hash = read_u64_le(sec, &mut spos, "cdl hash")?;
     }
     for c in &mut chunks {
-        c.sha_hash = read_fixed::<20>(buf, pos, "cdl sha_hash")?;
+        c.sha_hash = read_fixed::<20>(sec, &mut spos, "cdl sha_hash")?;
     }
     for c in &mut chunks {
-        c.group_num = read_u8(buf, pos, "cdl group_num")?;
+        c.group_num = read_u8(sec, &mut spos, "cdl group_num")?;
     }
     for c in &mut chunks {
-        c.window_size = read_u32_le(buf, pos, "cdl window_size")?;
+        c.window_size = read_u32_le(sec, &mut spos, "cdl window_size")?;
     }
     for c in &mut chunks {
-        c.file_size = read_i64_le(buf, pos, "cdl file_size")?;
+        c.file_size = read_i64_le(sec, &mut spos, "cdl file_size")?;
     }
 
-    if feature_level >= 22 && *pos < end {
+    if feature_level >= 22 && spos < sec.len() {
         for c in &mut chunks {
             c.secret_guid = Some(Guid::from_le_bytes(read_fixed::<16>(
-                buf,
-                pos,
+                sec,
+                &mut spos,
                 "cdl secret_guid",
             )?));
         }
         for c in &mut chunks {
-            c.window_size_compressed = read_u32_le(buf, pos, "cdl window_size_compressed")?;
+            c.window_size_compressed = read_u32_le(sec, &mut spos, "cdl window_size_compressed")?;
         }
         for c in &mut chunks {
-            c.encryption_tag = Some(read_fixed::<16>(buf, pos, "cdl encryption_tag")?);
+            c.encryption_tag = Some(read_fixed::<16>(sec, &mut spos, "cdl encryption_tag")?);
         }
     }
 
-    *pos = end;
     Ok((version, chunks))
 }
 
@@ -762,64 +764,46 @@ fn write_cdl(version: u8, chunks: &[ChunkInfo], feature_level: u32, out: &mut Ve
 }
 
 fn read_fml(buf: &[u8], pos: &mut usize) -> Result<(u8, Vec<FileManifest>)> {
-    let start = *pos;
-    let size = read_u32_le(buf, pos, "fml size")? as usize;
-    let end = start
-        .checked_add(size)
-        .ok_or(ManifestError::BoundsError { context: "fml end" })?;
-    if end > buf.len() {
-        return Err(ManifestError::TruncatedData {
-            context: "FML section",
-        });
-    }
+    let sec = read_section(buf, pos, "FML section")?;
+    let mut spos = 0usize;
 
-    let version = read_u8(buf, pos, "fml version")?;
-    let count = read_u32_le(buf, pos, "fml count")? as usize;
-    validate_count(count, end - *pos, 37, "fml count")?;
+    let version = read_u8(sec, &mut spos, "fml version")?;
+    let count = read_u32_le(sec, &mut spos, "fml count")? as usize;
+    validate_count(count, sec.len() - spos, 37, "fml count")?;
 
     let mut files: Vec<FileManifest> = (0..count).map(|_| FileManifest::default()).collect();
 
     for f in &mut files {
-        f.filename = read_fstring(buf, pos)?;
+        f.filename = read_fstring(sec, &mut spos)?;
     }
     for f in &mut files {
-        f.symlink_target = read_fstring(buf, pos)?;
+        f.symlink_target = read_fstring(sec, &mut spos)?;
     }
     for f in &mut files {
-        f.sha_hash = read_fixed::<20>(buf, pos, "fml sha_hash")?;
+        f.sha_hash = read_fixed::<20>(sec, &mut spos, "fml sha_hash")?;
     }
     for f in &mut files {
-        f.flags = read_u8(buf, pos, "fml flags")?;
+        f.flags = read_u8(sec, &mut spos, "fml flags")?;
     }
     for f in &mut files {
-        let tag_count = read_u32_le(buf, pos, "fml install_tags count")? as usize;
-        validate_count(
-            tag_count,
-            end.saturating_sub(*pos),
-            4,
-            "fml install_tags count",
-        )?;
+        let tag_count = read_u32_le(sec, &mut spos, "fml install_tags count")? as usize;
+        validate_count(tag_count, sec.len() - spos, 4, "fml install_tags count")?;
         f.install_tags.reserve(tag_count);
         for _ in 0..tag_count {
-            f.install_tags.push(read_fstring(buf, pos)?);
+            f.install_tags.push(read_fstring(sec, &mut spos)?);
         }
     }
     for f in &mut files {
-        let part_count = read_u32_le(buf, pos, "fml chunk_parts count")? as usize;
-        validate_count(
-            part_count,
-            end.saturating_sub(*pos),
-            28,
-            "fml chunk_parts count",
-        )?;
+        let part_count = read_u32_le(sec, &mut spos, "fml chunk_parts count")? as usize;
+        validate_count(part_count, sec.len() - spos, 28, "fml chunk_parts count")?;
         f.chunk_parts.reserve(part_count);
         let mut file_offset = 0u64;
         for _ in 0..part_count {
-            let p_start = *pos;
-            let p_size = read_u32_le(buf, pos, "chunk_part size")? as usize;
-            let guid = Guid::from_le_bytes(read_fixed::<16>(buf, pos, "chunk_part guid")?);
-            let offset = read_u32_le(buf, pos, "chunk_part offset")?;
-            let size = read_u32_le(buf, pos, "chunk_part data size")?;
+            let p_sec = read_section(sec, &mut spos, "chunk_part")?;
+            let mut ppos = 0usize;
+            let guid = Guid::from_le_bytes(read_fixed::<16>(p_sec, &mut ppos, "chunk_part guid")?);
+            let offset = read_u32_le(p_sec, &mut ppos, "chunk_part offset")?;
+            let size = read_u32_le(p_sec, &mut ppos, "chunk_part data size")?;
             f.chunk_parts.push(ChunkPart {
                 guid,
                 offset,
@@ -832,39 +816,27 @@ fn read_fml(buf: &[u8], pos: &mut usize) -> Result<(u8, Vec<FileManifest>)> {
                     .ok_or(ManifestError::BoundsError {
                         context: "file_offset overflow",
                     })?;
-            let p_end = p_start
-                .checked_add(p_size)
-                .ok_or(ManifestError::BoundsError {
-                    context: "chunk_part end",
-                })?;
-            if p_end < *pos || p_end > end {
-                return Err(ManifestError::BoundsError {
-                    context: "chunk_part declared size",
-                });
-            }
-            *pos = p_end;
         }
         f.file_size = file_offset;
     }
 
-    if version >= 1 && *pos < end {
+    if version >= 1 && spos < sec.len() {
         for f in &mut files {
-            let has_md5 = read_u32_le(buf, pos, "fml has_md5")?;
+            let has_md5 = read_u32_le(sec, &mut spos, "fml has_md5")?;
             if has_md5 != 0 {
-                f.md5_hash = Some(read_fixed::<16>(buf, pos, "fml md5")?);
+                f.md5_hash = Some(read_fixed::<16>(sec, &mut spos, "fml md5")?);
             }
         }
         for f in &mut files {
-            f.mime_type = read_fstring(buf, pos)?;
+            f.mime_type = read_fstring(sec, &mut spos)?;
         }
     }
-    if version >= 2 && *pos < end {
+    if version >= 2 && spos < sec.len() {
         for f in &mut files {
-            f.sha256_hash = Some(read_fixed::<32>(buf, pos, "fml sha256")?);
+            f.sha256_hash = Some(read_fixed::<32>(sec, &mut spos, "fml sha256")?);
         }
     }
 
-    *pos = end;
     Ok((version, files))
 }
 
@@ -925,32 +897,23 @@ fn write_fml(version: u8, files: &[FileManifest], out: &mut Vec<u8>) {
 }
 
 fn read_custom_fields(buf: &[u8], pos: &mut usize) -> Result<BTreeMap<String, String>> {
-    let start = *pos;
-    let size = read_u32_le(buf, pos, "custom_fields size")? as usize;
-    let end = start.checked_add(size).ok_or(ManifestError::BoundsError {
-        context: "custom_fields end",
-    })?;
-    if end > buf.len() {
-        return Err(ManifestError::TruncatedData {
-            context: "custom_fields section",
-        });
-    }
+    let sec = read_section(buf, pos, "custom_fields section")?;
+    let mut spos = 0usize;
 
-    let _version = read_u8(buf, pos, "custom_fields version")?;
-    let count = read_u32_le(buf, pos, "custom_fields count")? as usize;
-    validate_count(count, end - *pos, 8, "custom_fields count")?;
+    let _version = read_u8(sec, &mut spos, "custom_fields version")?;
+    let count = read_u32_le(sec, &mut spos, "custom_fields count")? as usize;
+    validate_count(count, sec.len() - spos, 8, "custom_fields count")?;
 
     let mut keys = Vec::with_capacity(count);
     for _ in 0..count {
-        keys.push(read_fstring(buf, pos)?);
+        keys.push(read_fstring(sec, &mut spos)?);
     }
     let mut map = BTreeMap::new();
     for key in keys {
-        let val = read_fstring(buf, pos)?;
+        let val = read_fstring(sec, &mut spos)?;
         map.insert(key, val);
     }
 
-    *pos = end;
     Ok(map)
 }
 
@@ -977,42 +940,26 @@ fn read_encrypted_data(
     if feature_level < 24 {
         return Ok(None);
     }
-    let start = *pos;
-    let size = read_u32_le(buf, pos, "encrypted_data size")? as usize;
-    let end = start.checked_add(size).ok_or(ManifestError::BoundsError {
-        context: "encrypted_data end",
-    })?;
-    if end > buf.len() {
-        return Err(ManifestError::TruncatedData {
-            context: "encrypted_data section",
-        });
-    }
+    let sec = read_section(buf, pos, "encrypted_data section")?;
+    let mut spos = 0usize;
 
-    let version = read_u8(buf, pos, "encrypted_data version")?;
-    let cipher_size = read_u32_le(buf, pos, "encrypted_data cipher_size")? as usize;
-    let inner = read_slice(buf, pos, cipher_size, "encrypted_data inner")?;
+    let version = read_u8(sec, &mut spos, "encrypted_data version")?;
+    let cipher_size = read_u32_le(sec, &mut spos, "encrypted_data cipher_size")? as usize;
+    let inner = read_slice(sec, &mut spos, cipher_size, "encrypted_data inner")?;
 
     let mut ipos = 0usize;
-    let edh_start = ipos;
-    let edh_size = read_u32_le(inner, &mut ipos, "edh size")? as usize;
-    let edh_version = read_u32_le(inner, &mut ipos, "edh version")?;
-    let stored_as = read_u8(inner, &mut ipos, "edh stored_as")?;
-    let data_uncompressed = read_u32_le(inner, &mut ipos, "edh uncompressed")?;
-    let data_compressed = read_u32_le(inner, &mut ipos, "edh compressed")?;
-    let iv_len = read_u32_le(inner, &mut ipos, "edh iv_len")? as usize;
-    let iv = read_slice(inner, &mut ipos, iv_len, "edh iv")?.to_vec();
-    let edh_end = edh_start
-        .checked_add(edh_size)
-        .ok_or(ManifestError::BoundsError { context: "edh end" })?;
-    if edh_end > inner.len() {
-        return Err(ManifestError::TruncatedData { context: "edh" });
-    }
-    ipos = edh_end;
+    let edh_sec = read_section(inner, &mut ipos, "edh")?;
+    let mut epos = 0usize;
+    let edh_version = read_u32_le(edh_sec, &mut epos, "edh version")?;
+    let stored_as = read_u8(edh_sec, &mut epos, "edh stored_as")?;
+    let data_uncompressed = read_u32_le(edh_sec, &mut epos, "edh uncompressed")?;
+    let data_compressed = read_u32_le(edh_sec, &mut epos, "edh compressed")?;
+    let iv_len = read_u32_le(edh_sec, &mut epos, "edh iv_len")? as usize;
+    let iv = read_slice(edh_sec, &mut epos, iv_len, "edh iv")?.to_vec();
 
     let ct_len = read_u32_le(inner, &mut ipos, "encrypted ciphertext_size")? as usize;
     let ciphertext = read_slice(inner, &mut ipos, ct_len, "encrypted ciphertext")?.to_vec();
 
-    *pos = end;
     Ok(Some(EncryptedData {
         version,
         header: EncryptedDataHeader {

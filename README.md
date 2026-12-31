@@ -8,13 +8,13 @@ A fast, lightweight, memory-safe CLI client for the Epic Games Store written in 
 - **HTTP/2 Async Concurrency & CDN Failover**: Built on `tokio` + `reqwest` (`rustls`, HTTP/2) with jittered exponential backoff and automatic mirror failover on transport errors, 5xx responses, or hash mismatches.
 - **Unified Atomic Staging, Delta Patching & Chunk-Level Resume**: Writes every file into an atomic `.era.tmp` staging file before committing (protecting existing files during overwrites and updates), coalesces and monotonically interleaves locally reused chunks with newly downloaded chunks (avoiding forward VDL zero-fills and double passes during updates), and journals completed chunks in SQLite WAL (`state.db`) for crash-safe resumption.
 - **Cryptographic Integrity & Security Hardening**:
-  - Supports binary (v12–v24, including v22+ AES-GCM encrypted manifests/chunks) and legacy JSON manifests.
-  - Mandatory SHA-1 and rolling-hash verification on every chunk before writing to disk, with bounded decompression limits.
-  - Strict path-traversal validation and symlink-containment enforcement across installations, verification, uninstall, launch, and cloud saves.
+  - Supports binary (v12–v24, including v22+ AES-GCM encrypted chunks and v24 encrypted manifests) and legacy JSON manifests (including UTF-8 BOM).
+  - Mandatory SHA-1 and rolling-hash verification on every chunk before writing to disk, with strict section-bounded binary parsing and bounded decompression limits.
+  - Strict cross-platform path validation (blocking traversal, NTFS Alternate Data Streams, Windows reserved device names, illegal characters, and trailing dots/spaces) and symlink-containment enforcement across installations, verification, moves, uninstall, cleanup, launch, and cloud saves.
   - File-locked, `0600`-permissioned credential storage with `ZeroizeOnDrop` secret handling, plus a process-wide single-writer lock (`ops.lock`) to prevent concurrent mutating operations.
-- **Storage-Aware Verification & Surgical Repair**: Multi-core SHA-1 file and symlink-target verification (`era verify`, `era import`, and pre-repair scan) powered by `rayon` in SSD mode or sorted single-threaded sequential reads in HDD mode (`--disk-mode hdd`), with targeted repair (`era repair`) that only re-downloads missing or corrupted files.
+- **Storage-Aware Verification & Surgical Repair**: Multi-core SHA-1 file and symlink-target verification (`era verify`, `era import`, and pre-repair scan) powered by `rayon` in SSD mode or sorted single-threaded sequential reads in HDD mode (`--disk-mode hdd`), with targeted repair (`era repair`) that only re-downloads missing or corrupted files while preserving saved `--install-tag` selections.
 - **Game Launching**: Online launch with one-time exchange codes and `.ovt` ownership tokens, offline mode, Wine/Proton prefix configuration (`no_wine` for native/Linux runners), custom wrappers, pre-launch commands, and non-destructive `--dry-run` / `--json` inspection.
-- **Epic Cloud Saves**: List, back up, bidirectionally sync (timestamp-aware with `CloudIncludeList`/`CloudExcludeList` filtering and two-phase chunk-before-manifest uploads), and clean broken manifests or orphaned cloud chunks.
+- **Epic Cloud Saves**: List, back up, bidirectionally sync (filter-aware and timestamp-aware with `CloudIncludeList`/`CloudExcludeList`, bounded packaging, and two-phase chunk-before-manifest uploads), and clean broken manifests or orphaned cloud chunks.
 - **Native Configuration & Maintenance**: Clean `config.toml` + versioned SQLite WAL state (`PRAGMA user_version`) under standard XDG/OS directories (or isolated via `--data-dir` / `ERA_DATA_DIR`), fuzzy game name/alias resolution, shell completions, and `era cleanup` storage maintenance.
 
 ## Quick Start
@@ -87,10 +87,10 @@ The compiled binary is written to `target/release/era` (or `target/release/era.e
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `era-manifest` | Binary (v12–v24, AES-GCM v22+) & JSON manifest parser/serializer, chunk verifier, Epic rolling hash, delta merger, path/symlink validator |
+| `era-manifest` | Binary (v12–v24, AES-GCM v22+ chunks / v24 manifests) & JSON manifest parser/serializer, chunk verifier, Epic rolling hash, delta merger, cross-platform path/symlink validator |
 | `era-api` | Async HTTP/2 client for Epic OAuth2, Assets v2, Bulk Catalog, Ownership Tokens, and Cloud Saves |
 | `era-store` | Versioned SQLite WAL state DB, chunk resume journal, TOML config, `0600` auth store, single-writer `OpsLock`, fuzzy game resolver |
-| `era-downloader` | Chunk-centric install planner, atomic `.era.tmp` scatter-writer, multi-CDN downloader, parallel verifier, symlink-safe FS ops |
+| `era-downloader` | Chunk-centric install planner, atomic `.era.tmp` scatter-writer, multi-CDN downloader, storage-aware verifier, symlink-safe FS ops |
 | `era-cli` | `era` CLI binary (`clap`, `indicatif`, `tracing`, launcher, modular cloud save sync/cleanup, maintenance) |
 
 ## Credits
@@ -99,4 +99,4 @@ The compiled binary is written to `target/release/era` (or `target/release/era.e
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Dual-licensed under `MIT OR Apache-2.0` (see [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE)).

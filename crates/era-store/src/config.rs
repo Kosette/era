@@ -122,8 +122,6 @@ pub struct GameConfig {
     #[serde(default)]
     pub offline: Option<bool>,
     #[serde(default)]
-    pub skip_update_check: Option<bool>,
-    #[serde(default)]
     pub start_params: Option<String>,
     #[serde(default)]
     pub language: Option<String>,

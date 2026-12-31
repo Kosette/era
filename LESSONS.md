@@ -79,8 +79,28 @@ This document records recurring pitfalls, subtle platform/protocol quirks, and d
 
 ---
 
-## 5. Build, Dependencies & Release Hygiene
+## 5. Binary Parsing, Platform Quirks & State Consistency
+
+### 5.1 Always slice binary sections before reading
+- **What happened**: Length-prefixed binary manifest sections (`meta`, `CDL`, `FML`, `custom_fields`, `encrypted_data`, `chunk_part`) previously checked `end <= buf.len()` and then kept reading against the outer `buf`. A crafted section declaring `size = 4` (or `0`) allowed `*pos` to exceed `end`, causing `end - *pos` to underflow (panic in debug, wrap to `usize::MAX` in release — bypassing `validate_count` OOM guards).
+- **Rule**: Validate `size >= 4 && start + size <= buf.len()`, advance `*pos = end`, and read strictly from the subslice `&buf[start + 4..end]` (`read_section`). In addition, apply `validate_count` everywhere a count controls `Vec::with_capacity`, including inside decrypted manifest payloads.
+- **JSON auto-detection**: Strip an optional UTF-8 BOM (`0xEF 0xBB 0xBF`) and RFC 8259 whitespace (` `, `\t`, `\r`, `\n` — NOT `is_ascii_whitespace`, because `0x0C` is the first little-endian byte of `MANIFEST_MAGIC = 0x44BEC00C`!).
+
+### 5.2 Windows path hazards & command-line splitting
+- **Path segments**: Blocking `..` and `C:` at depth 0 is not enough on Windows. Always reject NTFS Alternate Data Streams (`:`), illegal Windows filename characters (`< > : " | ? *`), reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, with or without extensions), and trailing dots/spaces on every segment of both manifest paths and symlink targets.
+- **Command splitting**: Never use POSIX `shlex::split` on Windows for `wrapper` or `pre_launch_command`, because it treats `\` as an escape character and mangles paths like `C:\Tools\mod.exe`. Use `split_command_line` (`split_game_args` on Windows, `shlex::split` on Unix).
+- **Canonicalized launch paths**: Always launch the verified canonical executable path (`canon_exe`) rather than the raw uncanonicalized path to eliminate symlink TOCTOU, stripping the `\\?\` verbatim prefix on Windows so legacy Win32 games do not break.
+
+### 5.3 Cleanup, resume records, and cloud save filter consistency
+- Never delete entries in `tmp/` or `manifests/` using `path.is_dir()` / `path.is_file()` (which follow symlinks); inspect via `fs::symlink_metadata` and unlink symlinks with `remove_entry_nofollow`.
+- When pruning orphaned `download_resume` rows in `era cleanup`, match against already-installed `(app_name, effective_build_id)` pairs — never delete all rows for an `app_name` in `installed_games`, or you will wipe an interrupted update to a newer `build_id`.
+- Keep local save freshness scanning (`latest_mtime_in_dir`) and save packaging (`package_savegame_blobs`) backed by the exact same `should_include_save_file` filter helper and enforce a hard RAM budget (`MAX_CLOUD_SAVE_PACKAGE_BYTES`) before reading local save files.
+
+---
+
+## 6. Build, Dependencies & Release Hygiene
 
 - **Keep `Cargo.lock` committed and verified** with `cargo check --workspace --locked`, since release builds use `--locked`.
+- **Run `cargo test --workspace --locked` on Windows CI** before building release binaries so Windows-specific symlink, path, and command-splitting code paths are continuously verified.
 - **Verify crate feature changes on major/minor upgrades** (e.g., `sha1 0.11` dropped the legacy `asm` feature; avoid dead dependencies in crate manifests).
 - **Keep clippy strict across all targets**: always run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` before committing or tagging a release.

@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use era_manifest::{Chunk, ChunkInfo, ChunkPart, DEFAULT_CHUNK_WINDOW, FileManifest, Manifest};
 use glob_match::glob_match;
 use sha1::{Digest, Sha1};
 use tracing::warn;
+
+/// Upper bound on total uncompressed local save data packaged into RAM for a single upload.
+pub const MAX_CLOUD_SAVE_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Parameters for packaging a local save directory into Epic cloud save blobs.
 pub struct SavePackageRequest<'a> {
@@ -25,7 +28,15 @@ pub struct SavePackageRequest<'a> {
 
 /// Packages a local savegame directory into Epic-compatible binary chunks + binary manifest blobs.
 pub fn package_savegame_blobs(req: &SavePackageRequest<'_>) -> Result<HashMap<String, Vec<u8>>> {
+    package_savegame_blobs_with_limit(req, MAX_CLOUD_SAVE_PACKAGE_BYTES)
+}
+
+pub(super) fn package_savegame_blobs_with_limit(
+    req: &SavePackageRequest<'_>,
+    max_total_bytes: u64,
+) -> Result<HashMap<String, Vec<u8>>> {
     let mut files_to_pack: Vec<(String, PathBuf)> = Vec::new();
+    let mut planned_bytes: u64 = 0;
     let mut stack = vec![req.input_dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         for entry in fs::read_dir(&cur)? {
@@ -43,14 +54,17 @@ pub fn package_savegame_blobs(req: &SavePackageRequest<'_>) -> Result<HashMap<St
                     .strip_prefix(req.input_dir)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                if !req.include_filters.is_empty()
-                    && !matches_any_pattern(&rel, req.include_filters)
-                {
+                if !should_include_save_file(&rel, req.include_filters, req.exclude_filters) {
                     continue;
                 }
-                if !req.exclude_filters.is_empty() && matches_any_pattern(&rel, req.exclude_filters)
-                {
-                    continue;
+                let file_len = entry.metadata()?.len();
+                planned_bytes = planned_bytes.saturating_add(file_len);
+                if planned_bytes > max_total_bytes {
+                    bail!(
+                        "Local save directory '{}' exceeds maximum cloud save package limit ({} bytes); verify --save-path or cloud filters.",
+                        req.input_dir.display(),
+                        max_total_bytes
+                    );
                 }
                 files_to_pack.push((rel, p));
             }
@@ -109,8 +123,17 @@ pub fn package_savegame_blobs(req: &SavePackageRequest<'_>) -> Result<HashMap<St
         Ok(())
     };
 
+    let mut actual_bytes: u64 = 0;
     for (rel, path) in files_to_pack {
         let data = fs::read(&path)?;
+        actual_bytes = actual_bytes.saturating_add(data.len() as u64);
+        if actual_bytes > max_total_bytes {
+            bail!(
+                "Local save directory '{}' exceeded maximum cloud save package limit ({} bytes) while reading.",
+                req.input_dir.display(),
+                max_total_bytes
+            );
+        }
         let file_sha: [u8; 20] = Sha1::digest(&data).into();
         let mut fm = FileManifest {
             filename: rel,
@@ -149,7 +172,21 @@ pub fn package_savegame_blobs(req: &SavePackageRequest<'_>) -> Result<HashMap<St
     Ok(blobs)
 }
 
-fn matches_any_pattern(filename: &str, patterns: &[String]) -> bool {
+pub(super) fn should_include_save_file(
+    rel: &str,
+    include_filters: &[String],
+    exclude_filters: &[String],
+) -> bool {
+    if !include_filters.is_empty() && !matches_any_pattern(rel, include_filters) {
+        return false;
+    }
+    if !exclude_filters.is_empty() && matches_any_pattern(rel, exclude_filters) {
+        return false;
+    }
+    true
+}
+
+pub(super) fn matches_any_pattern(filename: &str, patterns: &[String]) -> bool {
     let basename = filename.rsplit('/').next().unwrap_or(filename);
     patterns.iter().any(|p| {
         let p_norm = p.replace('\\', "/");
@@ -230,5 +267,30 @@ mod tests {
         )
         .unwrap();
         assert!(chunk.data.starts_with(b"hero_level_99"));
+    }
+
+    #[test]
+    fn cloud_save_packaging_enforces_size_limit() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("huge.sav"), vec![0xABu8; 64]).unwrap();
+
+        let err = package_savegame_blobs_with_limit(
+            &SavePackageRequest {
+                input_dir: dir.path(),
+                app_name: "DemoGame",
+                account_id: "acc123",
+                cloud_folder: "{appdata}/DemoGame",
+                cloud_folder_mac: None,
+                include_filters: &[],
+                exclude_filters: &[],
+                timestamp: Utc::now(),
+            },
+            32,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exceeds maximum cloud save package limit")
+        );
     }
 }
